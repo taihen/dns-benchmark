@@ -1385,7 +1385,7 @@ func TestQuicConnectionPool(t *testing.T) {
 		testPool.mu.Unlock()
 	})
 
-	t.Run("cleanup keeps old sessions that are still in use", func(t *testing.T) {
+	t.Run("cleanup keeps recently used idle sessions", func(t *testing.T) {
 		serverAddr := "test3.example.com:853"
 		testPool.mu.Lock()
 		testPool.connections[serverAddr] = []*quicConnection{{
@@ -1397,6 +1397,22 @@ func TestQuicConnectionPool(t *testing.T) {
 
 		testPool.mu.Lock()
 		assert.Len(t, testPool.connections[serverAddr], 1, "a recently used session must not be aged out")
+		testPool.mu.Unlock()
+	})
+
+	t.Run("cleanup keeps old sessions with active streams", func(t *testing.T) {
+		serverAddr := "test4.example.com:853"
+		testPool.mu.Lock()
+		testPool.connections[serverAddr] = []*quicConnection{{
+			lastUsed: time.Now().Add(-1 * time.Hour),
+			streams:  1,
+		}}
+		testPool.mu.Unlock()
+
+		testPool.cleanupStaleConnections()
+
+		testPool.mu.Lock()
+		assert.Len(t, testPool.connections[serverAddr], 1, "an active session must not be aged out while streams are open")
 		testPool.mu.Unlock()
 	})
 

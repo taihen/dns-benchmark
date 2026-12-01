@@ -137,9 +137,9 @@ func (p *quicConnectionPool) startCleanup() {
 // have been idle for longer than maxIdleTime. Sessions are not aged out while
 // they are still being used, so a long run keeps its warmed sessions.
 func (p *quicConnectionPool) cleanupStaleConnections() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	var toClose []*quic.Conn
 
+	p.mu.Lock()
 	now := time.Now()
 	for serverAddr, conns := range p.connections {
 		var activeConns []*quicConnection
@@ -150,7 +150,7 @@ func (p *quicConnectionPool) cleanupStaleConnections() {
 			}
 			if conn.streams == 0 && now.Sub(conn.lastUsed) > maxIdleTime {
 				if conn.session != nil {
-					_ = conn.session.CloseWithError(0, "cleanup")
+					toClose = append(toClose, conn.session)
 				}
 				continue
 			}
@@ -162,6 +162,11 @@ func (p *quicConnectionPool) cleanupStaleConnections() {
 		} else {
 			p.connections[serverAddr] = activeConns
 		}
+	}
+	p.mu.Unlock()
+
+	for _, session := range toClose {
+		_ = session.CloseWithError(0, "cleanup")
 	}
 }
 
@@ -193,7 +198,7 @@ func (p *quicConnectionPool) getConnection(ctx context.Context, serverAddr strin
 
 	p.mu.Lock()
 	for _, conn := range p.connections[key] {
-		if sessionClosed(conn.session) {
+		if conn.session == nil || sessionClosed(conn.session) {
 			// Connection is closed; cleanup removes it.
 			continue
 		}
@@ -271,18 +276,23 @@ func (p *quicConnectionPool) returnConnection(session *quic.Conn) {
 
 // closeAllConnections closes all pooled connections
 func (p *quicConnectionPool) closeAllConnections() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	var toClose []*quic.Conn
 
+	p.mu.Lock()
 	for _, conns := range p.connections {
 		for _, conn := range conns {
 			if conn.session != nil {
-				_ = conn.session.CloseWithError(0, "shutdown")
+				toClose = append(toClose, conn.session)
 			}
 		}
 	}
 	p.connections = make(map[string][]*quicConnection)
 	p.closed = true
+	p.mu.Unlock()
+
+	for _, session := range toClose {
+		_ = session.CloseWithError(0, "shutdown")
+	}
 }
 
 // shutdownPool gracefully shuts down the connection pool
@@ -531,11 +541,10 @@ func performDoQQuery(ctx context.Context, serverInfo config.ServerInfo, domain s
 		_ = session.CloseWithError(0, "temporary session complete")
 	}()
 
-	respBuf, err := exchangeDoQStream(ctx, session, packedMsg)
+	respBuf, latency, err := exchangeDoQStream(ctx, session, packedMsg, startTime)
 	if err != nil {
 		return QueryResult{Error: err}
 	}
-	latency := time.Since(startTime)
 
 	response := new(dns.Msg)
 	if err = response.Unpack(respBuf); err != nil {
@@ -548,42 +557,65 @@ func performDoQQuery(ctx context.Context, serverInfo config.ServerInfo, domain s
 	return QueryResult{Latency: latency, Response: response, Error: nil}
 }
 
+func doqStreamErr(ctx context.Context, op string, err error) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("doq query timed out: %w", ctx.Err())
+	}
+	return fmt.Errorf("doq failed to %s: %w", op, err)
+}
+
 // exchangeDoQStream sends a length-prefixed DNS query over a new QUIC stream
-// and returns the raw DNS response payload (RFC 9250).
-func exchangeDoQStream(ctx context.Context, session *quic.Conn, packedMsg []byte) ([]byte, error) {
+// and returns the raw DNS response payload (RFC 9250) and latency measured
+// before deferred stream teardown runs.
+func exchangeDoQStream(ctx context.Context, session *quic.Conn, packedMsg []byte, startTime time.Time) ([]byte, time.Duration, error) {
 	stream, err := session.OpenStreamSync(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("doq failed to open stream: %w", err)
+		return nil, 0, doqStreamErr(ctx, "open stream", err)
 	}
-	defer stream.CancelRead(0)
-	defer stream.CancelWrite(0)
+	writeClosed := false
+	defer func() {
+		if !writeClosed {
+			stream.CancelWrite(0)
+		}
+		stream.CancelRead(0)
+	}()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = stream.SetDeadline(deadline)
 	}
-	stopCancel := context.AfterFunc(ctx, func() { stream.CancelRead(0); stream.CancelWrite(0) })
+	stopCancel := context.AfterFunc(ctx, func() {
+		// Let stream.SetDeadline unblock timeouts with a timeout error; only
+		// cancel the stream directly on explicit cancellation.
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			stream.CancelRead(0)
+			stream.CancelWrite(0)
+		}
+	})
 	defer stopCancel()
 
 	lenPrefix := []byte{byte(len(packedMsg) >> 8), byte(len(packedMsg))}
 	if _, err = stream.Write(append(lenPrefix, packedMsg...)); err != nil {
-		return nil, fmt.Errorf("doq failed to write query: %w", err)
+		return nil, 0, doqStreamErr(ctx, "write query", err)
 	}
-	_ = stream.Close() // Close write side
+	if err = stream.Close(); err != nil {
+		return nil, 0, doqStreamErr(ctx, "close stream", err)
+	}
+	writeClosed = true
 
 	// Read response length prefix (RFC 9250 2-octet length field: 0..65535)
 	lenBuf := make([]byte, 2)
 	if _, err = io.ReadFull(stream, lenBuf); err != nil {
-		return nil, fmt.Errorf("doq failed to read length prefix: %w", err)
+		return nil, 0, doqStreamErr(ctx, "read length prefix", err)
 	}
 	respLen := int(lenBuf[0])<<8 | int(lenBuf[1])
 	if respLen == 0 {
-		return nil, &ResponseValidationError{Reason: "doq response length is zero"}
+		return nil, 0, &ResponseValidationError{Reason: "doq response length is zero"}
 	}
 
 	respBuf := make([]byte, respLen)
 	if _, err = io.ReadFull(stream, respBuf); err != nil {
-		return nil, fmt.Errorf("doq failed to read response body: %w", err)
+		return nil, 0, doqStreamErr(ctx, "read response body", err)
 	}
-	return respBuf, nil
+	return respBuf, time.Since(startTime), nil
 }
 
 // performQuery executes a DNS query with proper dependency injection for HTTP clients.
@@ -736,6 +768,13 @@ func (b *Benchmarker) effectiveConcurrency() int {
 	return max(b.Config.Concurrency, 1)
 }
 
+func (b *Benchmarker) effectiveQueryType() uint16 {
+	if qType := dns.StringToType[strings.ToUpper(b.Config.QueryType)]; qType != 0 {
+		return qType
+	}
+	return dns.TypeA
+}
+
 // runJobs executes a batch of query jobs concurrently with bounded workers and
 // passes every completed result to handle on the caller's goroutine.
 func (b *Benchmarker) runJobs(ctx context.Context, jobList []queryJob, handle func(queryJobResult)) {
@@ -747,9 +786,10 @@ func (b *Benchmarker) runJobs(ctx context.Context, jobList []queryJob, handle fu
 	var wg sync.WaitGroup
 
 	concurrency := min(b.effectiveConcurrency(), len(jobList))
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go b.queryWorker(ctx, &wg, jobs, resultsChan)
+	for range concurrency {
+		wg.Go(func() {
+			b.queryWorker(ctx, jobs, resultsChan)
+		})
 	}
 	for _, job := range jobList {
 		jobs <- job
@@ -775,10 +815,7 @@ func (b *Benchmarker) warmUp(ctx context.Context, servers []config.ServerInfo) i
 	if b.Config.NumQueries < 1 || len(servers) == 0 {
 		return 0
 	}
-	qType := dns.StringToType[strings.ToUpper(b.Config.QueryType)]
-	if qType == 0 {
-		qType = dns.TypeA
-	}
+	qType := b.effectiveQueryType()
 	sem := make(chan struct{}, b.effectiveConcurrency())
 	var sent atomic.Int64
 	var wg sync.WaitGroup
@@ -826,10 +863,7 @@ func (b *Benchmarker) runLatencyBenchmark(ctx context.Context, servers []config.
 		return
 	}
 
-	qType := dns.StringToType[strings.ToUpper(b.Config.QueryType)]
-	if qType == 0 {
-		qType = dns.TypeA
-	}
+	qType := b.effectiveQueryType()
 	cachedDomain := b.Config.Domain
 
 	for _, server := range servers {
@@ -1028,15 +1062,15 @@ func (b *Benchmarker) processCheckResult(res queryJobResult) {
 	case "dnssec", "dnssec-control":
 		b.recordDNSSECResult(serverKey, serverResult, res)
 	case "nxdomain":
-		recordNXDOMAINResult(serverResult, res)
+		b.recordNXDOMAINResult(serverResult, res)
 	case "rebinding":
 		b.recordRebindingResult(serverKey, res)
 	case "filtering":
-		recordFilteringResult(serverResult, res)
+		b.recordFilteringResult(serverResult, res)
 	case "accuracy":
 		b.recordAccuracyResult(serverKey, serverResult, res)
 	case "dotcom":
-		recordDotcomResult(serverResult, res)
+		b.recordDotcomResult(serverResult, res)
 	}
 }
 
@@ -1052,7 +1086,7 @@ func (b *Benchmarker) recordDNSSECResult(serverKey string, serverResult *analysi
 	serverResult.Checks["dnssec"] = analysis.StateFromBool(serverResult.SupportsDNSSEC, false)
 }
 
-func recordNXDOMAINResult(serverResult *analysis.ServerResult, res queryJobResult) {
+func (b *Benchmarker) recordNXDOMAINResult(serverResult *analysis.ServerResult, res queryJobResult) {
 	value := checkNXDOMAINHijack(res.result)
 	serverResult.NXDOMAINProbes++
 	if value == nil {
@@ -1078,7 +1112,7 @@ func (b *Benchmarker) recordRebindingResult(serverKey string, res queryJobResult
 	evidence.rebinding[res.qType] = analysis.StateFromBool(checkRebindingProtection(res.result), false)
 }
 
-func recordFilteringResult(serverResult *analysis.ServerResult, res queryJobResult) {
+func (b *Benchmarker) recordFilteringResult(serverResult *analysis.ServerResult, res queryJobResult) {
 	state := analysis.Inconclusive
 	if conclusiveResponse(res.result) && res.result.Response.Rcode == dns.RcodeSuccess && len(res.result.Response.Answer) > 0 {
 		state = analysis.Fail
@@ -1088,6 +1122,7 @@ func recordFilteringResult(serverResult *analysis.ServerResult, res queryJobResu
 			}
 		}
 	}
+	serverResult.FilteringProbes++ //nolint:staticcheck // keep deprecated v1 compatibility field populated
 	serverResult.FilteringStates = append(serverResult.FilteringStates, state)
 	serverResult.Checks["filtering"] = combineProbeStates(serverResult.FilteringStates, len(res.serverInfo.FilteringProbeDomains))
 }
@@ -1102,14 +1137,14 @@ func (b *Benchmarker) recordAccuracyResult(serverKey string, serverResult *analy
 	serverResult.Checks["accuracy"] = analysis.StateFromBool(serverResult.IsAccurate, false)
 }
 
-func recordDotcomResult(serverResult *analysis.ServerResult, res queryJobResult) {
+func (b *Benchmarker) recordDotcomResult(serverResult *analysis.ServerResult, res queryJobResult) {
 	// The probe name does not exist, so NXDOMAIN is the only correct answer.
 	// A fast SERVFAIL or REFUSED is a failure, not a latency sample. Errors
 	// and truncation stay inconclusive. Either way the server's score is
 	// +Inf (see analysis.computeScore) and it is not recommended (see
 	// output.findBestServer), so a failed probe cannot improve its standing
 	// by dropping out of the score. Only a probe that was never sent
-	// (skipped above) is left out of the score.
+	// (skipped in processCheckResult) is left out of the score.
 	if !conclusiveResponse(res.result) {
 		return
 	}
@@ -1125,8 +1160,7 @@ func recordDotcomResult(serverResult *analysis.ServerResult, res queryJobResult)
 // queryWorker executes query jobs (used for both latency and checks).
 // After ctx is cancelled, remaining jobs are drained and reported as skipped
 // so partial results stay valid.
-func (b *Benchmarker) queryWorker(ctx context.Context, wg *sync.WaitGroup, jobs <-chan queryJob, results chan<- queryJobResult) {
-	defer wg.Done()
+func (b *Benchmarker) queryWorker(ctx context.Context, jobs <-chan queryJob, results chan<- queryJobResult) {
 	for job := range jobs {
 		results <- b.executeJob(ctx, job)
 		b.progress.increment()

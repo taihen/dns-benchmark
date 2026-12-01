@@ -77,6 +77,7 @@ var (
 	validRoles             = []string{"general", "security", "family", "ads", "social"}
 	validECS               = []string{"enabled", "disabled", "unknown"}
 	validDNSSECClaims      = []string{"validating", "unknown"}
+	validProtocols         = []string{"udp", "tcp", "dot", "doh", "doq"}
 	validFilteringPolicies = []string{"unfiltered", "uncensored", "malware", "security", "configurable", "ads", "trackers", "adult", "family", "child", "social", "legal", "legal-only", "proxy", "mixed-content"}
 )
 
@@ -113,20 +114,20 @@ func (c *Catalog) Validate() error {
 	if c.Version == "" || len(c.Profiles) == 0 {
 		return fmt.Errorf("catalogue requires version and profiles")
 	}
-	ids := map[string]bool{}
+	seenIDs := map[string]bool{}
 	for _, p := range c.Profiles {
-		if err := validateProfile(p, ids); err != nil {
+		if err := validateProfile(p, seenIDs); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateProfile(p ResolverProfile, ids map[string]bool) error {
-	if p.ID == "" || ids[p.ID] {
+func validateProfile(p ResolverProfile, seenIDs map[string]bool) error {
+	if p.ID == "" || seenIDs[p.ID] {
 		return fmt.Errorf("duplicate or empty profile ID %q", p.ID)
 	}
-	ids[p.ID] = true
+	seenIDs[p.ID] = true
 	if !hasRequiredProfileMetadata(p) {
 		return fmt.Errorf("incomplete metadata for %s", p.ID)
 	}
@@ -157,12 +158,12 @@ func validateProfile(p ResolverProfile, ids map[string]bool) error {
 		}
 	}
 	for _, protocol := range p.Protocols {
-		if !slices.Contains([]string{"udp", "tcp", "dot", "doh", "doq"}, protocol) {
+		if !slices.Contains(validProtocols, protocol) {
 			return fmt.Errorf("unsupported protocol %s", protocol)
 		}
 	}
 	for _, e := range p.Endpoints {
-		if err := validateEndpoint(p, e, ids); err != nil {
+		if err := validateEndpoint(p.Protocols, e, seenIDs); err != nil {
 			return err
 		}
 	}
@@ -181,12 +182,12 @@ func hasRequiredProfileMetadata(p ResolverProfile) bool {
 		len(p.Protocols) > 0
 }
 
-func validateEndpoint(p ResolverProfile, e Endpoint, ids map[string]bool) error {
-	if e.ID == "" || ids[e.ID] {
+func validateEndpoint(allowedProtocols []string, e Endpoint, seenIDs map[string]bool) error {
+	if e.ID == "" || seenIDs[e.ID] {
 		return fmt.Errorf("duplicate or empty endpoint ID %q", e.ID)
 	}
-	ids[e.ID] = true
-	if !slices.Contains(p.Protocols, e.Protocol) {
+	seenIDs[e.ID] = true
+	if !slices.Contains(allowedProtocols, e.Protocol) {
 		return fmt.Errorf("undocumented protocol for %s", e.ID)
 	}
 	if e.Port < 1 || e.Port > 65535 {

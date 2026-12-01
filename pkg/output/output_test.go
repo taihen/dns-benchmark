@@ -42,28 +42,6 @@ func TestFormatLatency(t *testing.T) {
 	}
 }
 
-func TestFormatStdDev(t *testing.T) {
-	tests := []struct {
-		name          string
-		stdDev        time.Duration
-		hasEnoughData bool // Needs > 1 data point
-		want          string
-	}{
-		{"zero stddev enough data", 0, true, "0.0 ms"},
-		{"zero stddev not enough data", 0, false, "N/A"},
-		{"positive stddev enough data", 56789 * time.Microsecond, true, "56.8 ms"}, // Rounds up
-		{"positive stddev not enough data", 56 * time.Millisecond, false, "N/A"},
-		{"sub-millisecond", 750 * time.Microsecond, true, "0.8 ms"}, // Rounds up
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := formatStdDev(tt.stdDev, tt.hasEnoughData); got != tt.want {
-				t.Errorf("formatStdDev() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestFormatDurationPointer(t *testing.T) {
 	d1 := 123456 * time.Microsecond
 	d2 := 500 * time.Microsecond
@@ -909,8 +887,7 @@ func TestPrintSummary(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
-			serverResults := getServerResultsSlice(tt.results)
-			sortServerResults(serverResults)
+			serverResults := sortedServerResults(tt.results)
 			printSummary(&buf, serverResults, tt.cfg)
 			output := buf.String()
 

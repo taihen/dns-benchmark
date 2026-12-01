@@ -47,6 +47,10 @@ type ServerResult struct {
 	NXDOMAINProbes int
 	// NXDOMAINInconclusive is set when any NXDOMAIN probe lacked a usable answer.
 	NXDOMAINInconclusive bool
+	// FilteringProbes counts filtering probes answered so far.
+	//
+	// Deprecated: use len(FilteringStates).
+	FilteringProbes int
 	// FilteringStates holds the outcome of each filtering probe.
 	FilteringStates []CheckState
 	// ExtendedDNSErrors lists every Extended DNS Error info code (RFC 8914)
