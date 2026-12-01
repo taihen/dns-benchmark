@@ -114,7 +114,10 @@ func WriteJSONResults(writer io.Writer, results *analysis.BenchmarkResults, cfg 
 
 // sortedServerResults extracts and deterministically sorts results for output.
 func sortedServerResults(results *analysis.BenchmarkResults) []*analysis.ServerResult {
-	serverResults := getServerResultsSlice(results)
+	if results == nil {
+		return nil
+	}
+	serverResults := slices.Collect(maps.Values(results.Results))
 	sortServerResults(serverResults)
 	return serverResults
 }
@@ -123,19 +126,6 @@ func sortedServerResults(results *analysis.BenchmarkResults) []*analysis.ServerR
 // be ranked and serialized to JSON/CSV/console. NaN and +/-Inf are unrankable.
 func isRankableScore(score float64) bool {
 	return !math.IsNaN(score) && !math.IsInf(score, 0)
-}
-
-// getServerResultsSlice extracts the ServerResult slice from the BenchmarkResults map.
-// It converts the map of server results into a slice for easier iteration and sorting.
-func getServerResultsSlice(results *analysis.BenchmarkResults) []*analysis.ServerResult {
-	if results == nil {
-		return nil
-	}
-	slice := make([]*analysis.ServerResult, 0, len(results.Results))
-	for _, res := range results.Results {
-		slice = append(slice, res)
-	}
-	return slice
 }
 
 // sortServerResults sorts catalogue results by ranking group (transport and IP
@@ -203,9 +193,9 @@ func buildRow(res *analysis.ServerResult, cfg *config.Config) []string {
 		res.ServerAddress,
 		res.Protocol,
 		formatLatency(res.AvgCachedLatency, len(res.CachedLatencies) > 0),
-		formatStdDev(res.StdDevCachedLatency, len(res.CachedLatencies) > 1),
+		formatLatency(res.StdDevCachedLatency, len(res.CachedLatencies) > 1),
 		formatLatency(res.AvgUncachedLatency, len(res.UncachedLatencies) > 0),
-		formatStdDev(res.StdDevUncachedLatency, len(res.UncachedLatencies) > 1),
+		formatLatency(res.StdDevUncachedLatency, len(res.UncachedLatencies) > 1),
 		formatScore(res.Score),
 		formatReliability(res),
 	}
@@ -408,10 +398,10 @@ func printConclusion(writer io.Writer, heading string, results []*analysis.Serve
 		_, _ = fmt.Fprintf(writer, "  Composite Score:      %s\n", formatScore(bestServer.Score))
 		_, _ = fmt.Fprintf(writer, "  Avg Uncached Latency: %s (StdDev: %s)\n",
 			formatLatency(bestServer.AvgUncachedLatency, len(bestServer.UncachedLatencies) > 0),
-			formatStdDev(bestServer.StdDevUncachedLatency, len(bestServer.UncachedLatencies) > 1))
+			formatLatency(bestServer.StdDevUncachedLatency, len(bestServer.UncachedLatencies) > 1))
 		_, _ = fmt.Fprintf(writer, "  Avg Cached Latency:   %s (StdDev: %s)\n",
 			formatLatency(bestServer.AvgCachedLatency, len(bestServer.CachedLatencies) > 0),
-			formatStdDev(bestServer.StdDevCachedLatency, len(bestServer.CachedLatencies) > 1))
+			formatLatency(bestServer.StdDevCachedLatency, len(bestServer.CachedLatencies) > 1))
 		if cfg.CheckDotcom && bestServer.DotcomLatency != nil {
 			_, _ = fmt.Fprintf(writer, "  .com Latency:         %s\n", formatDurationPointer(bestServer.DotcomLatency))
 		}
@@ -549,23 +539,16 @@ func durationMillisPtr(d time.Duration, ok bool) *float64 {
 	if !ok {
 		return nil
 	}
-	ms := durationMillis(d)
-	return &ms
+	return new(durationMillis(d))
 }
 
-// formatLatency formats a latency duration for console output.
-// It returns "N/A" if there were no successful queries, or the latency in milliseconds with one decimal place.
-func formatLatency(latency time.Duration, hasSuccess bool) string {
-	if !hasSuccess {
+// formatLatency formats a latency or standard-deviation duration for console output.
+// It returns "N/A" when applicable is false, or the duration in milliseconds with one decimal place.
+func formatLatency(d time.Duration, applicable bool) string {
+	if !applicable {
 		return "N/A"
 	}
-	return fmt.Sprintf("%.1f ms", durationMillis(latency))
-}
-
-// formatStdDev formats a standard deviation duration for console output.
-// It returns "N/A" if there's not enough data (less than 2 data points), or the std dev in milliseconds.
-func formatStdDev(stdDev time.Duration, hasEnoughData bool) string {
-	return formatLatency(stdDev, hasEnoughData)
+	return fmt.Sprintf("%.1f ms", durationMillis(d))
 }
 
 // formatScoreCSV formats a composite score for CSV output.

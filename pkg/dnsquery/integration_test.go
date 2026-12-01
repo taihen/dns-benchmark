@@ -367,6 +367,7 @@ func TestLocalDoQStreamTimeout(t *testing.T) {
 	start := time.Now()
 	result := performDoQQuery(ctx, config.ServerInfo{Address: listener.Addr().String(), TLSRootCAs: roots, Metadata: catalog.Metadata{TLSServerName: "resolver.fixture"}}, "example.test", dns.TypeA, 150*time.Millisecond, pool)
 	assert.Error(t, result.Error)
+	assert.Equal(t, OutcomeTimeout, classifyQueryResult(result))
 	assert.Less(t, time.Since(start), time.Second)
 	cancel()
 	<-done
