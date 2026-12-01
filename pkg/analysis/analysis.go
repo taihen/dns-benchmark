@@ -47,8 +47,6 @@ type ServerResult struct {
 	NXDOMAINProbes int
 	// NXDOMAINInconclusive is set when any NXDOMAIN probe lacked a usable answer.
 	NXDOMAINInconclusive bool
-	// FilteringProbes counts filtering probes answered so far.
-	FilteringProbes int
 	// FilteringStates holds the outcome of each filtering probe.
 	FilteringStates []CheckState
 	// ExtendedDNSErrors lists every Extended DNS Error info code (RFC 8914)
@@ -116,23 +114,11 @@ func (sr *ServerResult) CalculateMetrics() {
 		sr.Reliability = 0.0
 	}
 
-	// Calculate Cached Latency Metrics
-	if len(sr.CachedLatencies) > 0 {
-		sr.AvgCachedLatency = calculateAverage(sr.CachedLatencies)
-		sr.StdDevCachedLatency = calculateStdDev(sr.CachedLatencies, sr.AvgCachedLatency)
-	} else {
-		sr.AvgCachedLatency = 0
-		sr.StdDevCachedLatency = 0
-	}
-
-	// Calculate Uncached Latency Metrics
-	if len(sr.UncachedLatencies) > 0 {
-		sr.AvgUncachedLatency = calculateAverage(sr.UncachedLatencies)
-		sr.StdDevUncachedLatency = calculateStdDev(sr.UncachedLatencies, sr.AvgUncachedLatency)
-	} else {
-		sr.AvgUncachedLatency = 0
-		sr.StdDevUncachedLatency = 0
-	}
+	// Calculate Cached and Uncached Latency Metrics (empty slices yield 0)
+	sr.AvgCachedLatency = calculateAverage(sr.CachedLatencies)
+	sr.StdDevCachedLatency = calculateStdDev(sr.CachedLatencies, sr.AvgCachedLatency)
+	sr.AvgUncachedLatency = calculateAverage(sr.UncachedLatencies)
+	sr.StdDevUncachedLatency = calculateStdDev(sr.UncachedLatencies, sr.AvgUncachedLatency)
 
 	// Composite performance score (depends on the averages computed above).
 	sr.Score = computeScore(sr)

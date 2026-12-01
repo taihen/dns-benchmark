@@ -1370,9 +1370,8 @@ func TestQuicConnectionPool(t *testing.T) {
 		// Add a mock old connection
 		testPool.mu.Lock()
 		mockConn := &quicConnection{
-			session:   nil,                            // Mock session - won't be used in cleanup test
-			lastUsed:  time.Now().Add(-1 * time.Hour), // Very old
-			createdAt: time.Now().Add(-2 * time.Hour), // Very old
+			session:  nil,                            // Mock session - won't be used in cleanup test
+			lastUsed: time.Now().Add(-1 * time.Hour), // Very old
 		}
 		testPool.connections[serverAddr] = []*quicConnection{mockConn}
 		testPool.mu.Unlock()
@@ -1390,8 +1389,7 @@ func TestQuicConnectionPool(t *testing.T) {
 		serverAddr := "test3.example.com:853"
 		testPool.mu.Lock()
 		testPool.connections[serverAddr] = []*quicConnection{{
-			lastUsed:  time.Now(),
-			createdAt: time.Now().Add(-2 * time.Hour),
+			lastUsed: time.Now(),
 		}}
 		testPool.mu.Unlock()
 

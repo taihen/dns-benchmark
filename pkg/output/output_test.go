@@ -567,13 +567,11 @@ func TestWriteJSONResults(t *testing.T) {
 }
 
 func TestBuildJSONResultScore(t *testing.T) {
-	cfg := &config.Config{}
-
-	finite := buildJSONResult(&analysis.ServerResult{ServerAddress: "1.1.1.1", Score: 12.5}, cfg)
+	finite := buildJSONResult(&analysis.ServerResult{ServerAddress: "1.1.1.1", Score: 12.5})
 	require.NotNil(t, finite.Score)
 	assert.InDelta(t, 12.5, *finite.Score, 1e-9)
 
-	unrankable := buildJSONResult(&analysis.ServerResult{ServerAddress: "2.2.2.2", Score: math.Inf(1)}, cfg)
+	unrankable := buildJSONResult(&analysis.ServerResult{ServerAddress: "2.2.2.2", Score: math.Inf(1)})
 	assert.Nil(t, unrankable.Score, "unrankable score must serialize as null")
 }
 
@@ -599,9 +597,7 @@ func TestPrintServerWarnings_NoLowReliabilityWarningWhenNeverAttempted(t *testin
 }
 
 func TestBuildJSONResultSkippedQueries(t *testing.T) {
-	cfg := &config.Config{}
-
-	interrupted := buildJSONResult(&analysis.ServerResult{ServerAddress: "1.1.1.1", TotalQueries: 10, Skipped: 6}, cfg)
+	interrupted := buildJSONResult(&analysis.ServerResult{ServerAddress: "1.1.1.1", TotalQueries: 10, Skipped: 6})
 	assert.Equal(t, 6, interrupted.SkippedQueries, "skipped queries must be reported for interrupted runs")
 	assert.Equal(t, 10, interrupted.TotalLatencyQueries)
 }

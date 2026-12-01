@@ -442,16 +442,7 @@ func parseServerString(serverStr string) (ServerInfo, error) {
 		addrPart = rest
 		switch scheme {
 		case "https":
-			u, err := url.Parse(serverStr)
-			if err != nil || u.Hostname() == "" || !isValidHostname(u.Hostname()) || u.User != nil || u.Fragment != "" {
-				return ServerInfo{}, fmt.Errorf("invalid DoH URL %q", serverStr)
-			}
-			if u.Port() != "" {
-				if err := validatePort(u.Port()); err != nil {
-					return ServerInfo{}, err
-				}
-			}
-			return ServerInfo{Address: serverStr, Protocol: DOH, Hostname: u.Hostname(), DoHPath: u.Path}, nil
+			return parseDoHServer(serverStr)
 		case "udp":
 			protocol = UDP
 		case "tcp":
@@ -470,33 +461,14 @@ func parseServerString(serverStr string) (ServerInfo, error) {
 			fmt.Fprintf(os.Stderr, "Warning: Unrecognized protocol scheme '%s' in '%s', assuming UDP.\n", scheme, serverStr)
 		}
 	}
+
 	defaultPort := "53"
 	if protocol == DOT || protocol == DOQ {
 		defaultPort = "853"
 	}
-	port := defaultPort
-	host := addrPart
-	if h, p, err := net.SplitHostPort(addrPart); err == nil {
-		host, port = h, p
-		// SplitHostPort strips brackets around any host, so "[1.2.3.4]:53"
-		// would otherwise pass as 1.2.3.4. Brackets are only valid for IPv6.
-		if strings.HasPrefix(addrPart, "[") && !isBracketableIPv6(h) {
-			return ServerInfo{}, fmt.Errorf("invalid bracketed IPv6 %q", addrPart)
-		}
-		if !isNumeric(p) {
-			// Historical behaviour: a non-numeric port falls back to the
-			// protocol default with a warning. Numeric out-of-range ports
-			// still fail below, as they could never have connected.
-			fmt.Fprintf(os.Stderr, "Warning: Invalid port in '%s', using default port %s for host '%s'.\n", serverStr, defaultPort, h)
-			port = defaultPort
-		}
-	} else if strings.HasPrefix(addrPart, "[") && strings.HasSuffix(addrPart, "]") {
-		host = strings.TrimSuffix(strings.TrimPrefix(addrPart, "["), "]")
-		if !isBracketableIPv6(host) {
-			return ServerInfo{}, fmt.Errorf("invalid bracketed IPv6 %q", addrPart)
-		}
-	} else if strings.Contains(addrPart, ":") && net.ParseIP(addrPart) == nil {
-		return ServerInfo{}, fmt.Errorf("invalid address or port %q", addrPart)
+	host, port, err := splitServerHostPort(serverStr, addrPart, defaultPort)
+	if err != nil {
+		return ServerInfo{}, err
 	}
 	if err := validatePort(port); err != nil {
 		return ServerInfo{}, err
@@ -505,6 +477,48 @@ func parseServerString(serverStr string) (ServerInfo, error) {
 		return ServerInfo{}, fmt.Errorf("invalid host %q", host)
 	}
 	return ServerInfo{Address: net.JoinHostPort(host, port), Protocol: protocol, Hostname: host}, nil
+}
+
+func parseDoHServer(serverStr string) (ServerInfo, error) {
+	u, err := url.Parse(serverStr)
+	if err != nil || u.Hostname() == "" || !isValidHostname(u.Hostname()) || u.User != nil || u.Fragment != "" {
+		return ServerInfo{}, fmt.Errorf("invalid DoH URL %q", serverStr)
+	}
+	if u.Port() != "" {
+		if err := validatePort(u.Port()); err != nil {
+			return ServerInfo{}, err
+		}
+	}
+	return ServerInfo{Address: serverStr, Protocol: DOH, Hostname: u.Hostname(), DoHPath: u.Path}, nil
+}
+
+func splitServerHostPort(serverStr, addrPart, defaultPort string) (string, string, error) {
+	if h, p, err := net.SplitHostPort(addrPart); err == nil {
+		// SplitHostPort strips brackets around any host, so "[1.2.3.4]:53"
+		// would otherwise pass as 1.2.3.4. Brackets are only valid for IPv6.
+		if strings.HasPrefix(addrPart, "[") && !isBracketableIPv6(h) {
+			return "", "", fmt.Errorf("invalid bracketed IPv6 %q", addrPart)
+		}
+		if !isNumeric(p) {
+			// Historical behaviour: a non-numeric port falls back to the
+			// protocol default with a warning. Numeric out-of-range ports
+			// still fail below, as they could never have connected.
+			fmt.Fprintf(os.Stderr, "Warning: Invalid port in '%s', using default port %s for host '%s'.\n", serverStr, defaultPort, h)
+			p = defaultPort
+		}
+		return h, p, nil
+	}
+	if strings.HasPrefix(addrPart, "[") && strings.HasSuffix(addrPart, "]") {
+		host := strings.TrimSuffix(strings.TrimPrefix(addrPart, "["), "]")
+		if !isBracketableIPv6(host) {
+			return "", "", fmt.Errorf("invalid bracketed IPv6 %q", addrPart)
+		}
+		return host, defaultPort, nil
+	}
+	if strings.Contains(addrPart, ":") && net.ParseIP(addrPart) == nil {
+		return "", "", fmt.Errorf("invalid address or port %q", addrPart)
+	}
+	return addrPart, defaultPort, nil
 }
 
 // parseAndDeduplicateServers parses a list of server endpoint strings,
