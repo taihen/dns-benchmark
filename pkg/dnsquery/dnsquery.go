@@ -86,15 +86,14 @@ const (
 // its own stream (RFC 9250, section 4.2), so one session serves concurrent
 // queries; streams counts the queries currently using it.
 type quicConnection struct {
-	session   *quic.Conn
-	lastUsed  time.Time
-	createdAt time.Time
-	streams   int
+	session  *quic.Conn
+	lastUsed time.Time
+	streams  int
 }
 
 // quicConnectionPool manages QUIC connections for DoQ queries
 type quicConnectionPool struct {
-	mu           sync.RWMutex
+	mu           sync.Mutex
 	connections  map[string][]*quicConnection // key: serverAddress|serverName
 	dialing      map[string]int               // in-flight dials reserving pool slots
 	resolvedMu   sync.Mutex
@@ -194,16 +193,14 @@ func (p *quicConnectionPool) getConnection(ctx context.Context, serverAddr strin
 
 	p.mu.Lock()
 	for _, conn := range p.connections[key] {
-		select {
-		case <-conn.session.Context().Done():
+		if sessionClosed(conn.session) {
 			// Connection is closed; cleanup removes it.
 			continue
-		default:
-			conn.streams++
-			conn.lastUsed = time.Now()
-			p.mu.Unlock()
-			return conn.session, true, nil
 		}
+		conn.streams++
+		conn.lastUsed = time.Now()
+		p.mu.Unlock()
+		return conn.session, true, nil
 	}
 	// Reserve a pool slot when under the limit; otherwise dial a temporary
 	// connection that the caller closes after use.
@@ -237,12 +234,10 @@ func (p *quicConnectionPool) getConnection(ctx context.Context, serverAddr strin
 		// The pool shut down during the dial; hand back a temporary session.
 		return session, false, nil
 	}
-	now := time.Now()
 	p.connections[key] = append(p.connections[key], &quicConnection{
-		session:   session,
-		lastUsed:  now,
-		createdAt: now,
-		streams:   1,
+		session:  session,
+		lastUsed: time.Now(),
+		streams:  1,
 	})
 	return session, true, nil
 }
@@ -303,11 +298,28 @@ type DNSExchanger interface {
 	ExchangeContext(context.Context, *dns.Msg, string) (*dns.Msg, time.Duration, error)
 }
 
-// performQueryWithClient exchanges and validates a DNS message using an injectable client.
-func performQueryWithClient(ctx context.Context, client DNSExchanger, serverAddr, domain string, qType uint16, timeout time.Duration) QueryResult {
+// newDNSQuery builds a DNS query message with EDNS0 DNSSEC opt-in.
+func newDNSQuery(domain string, qType uint16) *dns.Msg {
 	msg := new(dns.Msg)
 	msg.SetQuestion(dns.Fqdn(domain), qType)
 	msg.SetEdns0(4096, true) // Opt-in to DNSSEC requests via EDNS0
+	return msg
+}
+
+func newDNSClient(netName string, timeout time.Duration, tlsConfig *tls.Config) *dns.Client {
+	return &dns.Client{
+		Net:          netName,
+		TLSConfig:    tlsConfig,
+		Timeout:      timeout,
+		DialTimeout:  timeout,
+		ReadTimeout:  timeout,
+		WriteTimeout: timeout,
+	}
+}
+
+// performQueryWithClient exchanges and validates a DNS message using an injectable client.
+func performQueryWithClient(ctx context.Context, client DNSExchanger, serverAddr, domain string, qType uint16, timeout time.Duration) QueryResult {
+	msg := newDNSQuery(domain, qType)
 
 	startTime := time.Now()
 	response, _, err := client.ExchangeContext(ctx, msg, serverAddr)
@@ -331,13 +343,13 @@ func performQueryWithClient(ctx context.Context, client DNSExchanger, serverAddr
 
 // performUDPQuery performs a DNS query over UDP.
 func performUDPQuery(ctx context.Context, serverInfo config.ServerInfo, domain string, qType uint16, timeout time.Duration) QueryResult {
-	client := &dns.Client{Net: networkForFamily("udp", serverInfo.IPFamily), Timeout: timeout, DialTimeout: timeout, ReadTimeout: timeout, WriteTimeout: timeout}
+	client := newDNSClient(networkForFamily("udp", serverInfo.IPFamily), timeout, nil)
 	return performQueryWithClient(ctx, client, serverInfo.Address, domain, qType, timeout)
 }
 
 // performTCPQuery performs a DNS query over TCP.
 func performTCPQuery(ctx context.Context, serverInfo config.ServerInfo, domain string, qType uint16, timeout time.Duration) QueryResult {
-	client := &dns.Client{Net: networkForFamily("tcp", serverInfo.IPFamily), Timeout: timeout, DialTimeout: timeout, ReadTimeout: timeout, WriteTimeout: timeout}
+	client := newDNSClient(networkForFamily("tcp", serverInfo.IPFamily), timeout, nil)
 	return performQueryWithClient(ctx, client, serverInfo.Address, domain, qType, timeout)
 }
 
@@ -349,11 +361,7 @@ func performDoTQuery(ctx context.Context, serverInfo config.ServerInfo, domain s
 		RootCAs:    serverInfo.TLSRootCAs,
 		MinVersion: tls.VersionTLS12,
 	}
-	client := &dns.Client{
-		Net:       networkForFamily("tcp", serverInfo.IPFamily) + "-tls",
-		TLSConfig: tlsConfig,
-		Timeout:   timeout, DialTimeout: timeout, ReadTimeout: timeout, WriteTimeout: timeout,
-	}
+	client := newDNSClient(networkForFamily("tcp", serverInfo.IPFamily)+"-tls", timeout, tlsConfig)
 	return performQueryWithClient(ctx, client, serverInfo.Address, domain, qType, timeout)
 }
 
@@ -361,9 +369,7 @@ func performDoTQuery(ctx context.Context, serverInfo config.ServerInfo, domain s
 // It constructs an HTTP request with the DNS query message and sends it to the DoH server.
 // If httpClient is nil, a new client is created for this query.
 func performDoHQuery(ctx context.Context, serverInfo config.ServerInfo, domain string, qType uint16, timeout time.Duration, httpClient *http.Client) QueryResult {
-	msg := new(dns.Msg)
-	msg.SetQuestion(dns.Fqdn(domain), qType)
-	msg.SetEdns0(4096, true)
+	msg := newDNSQuery(domain, qType)
 
 	packedMsg, err := msg.Pack()
 	if err != nil {
@@ -485,10 +491,8 @@ func (p *quicConnectionPool) resolveForFamily(ctx context.Context, serverInfo co
 // performDoQQuery performs a DNS query over QUIC (DoQ).
 // It uses connection pooling to reuse QUIC sessions for better performance.
 func performDoQQuery(ctx context.Context, serverInfo config.ServerInfo, domain string, qType uint16, timeout time.Duration, pool *quicConnectionPool) QueryResult {
-	msg := new(dns.Msg)
-	msg.SetQuestion(dns.Fqdn(domain), qType)
+	msg := newDNSQuery(domain, qType)
 	msg.Id = 0
-	msg.SetEdns0(4096, true)
 
 	packedMsg, err := msg.Pack()
 	if err != nil {
@@ -515,13 +519,10 @@ func performDoQQuery(ctx context.Context, serverInfo config.ServerInfo, domain s
 	defer cancel()
 
 	startTime := time.Now()
-	// Get QUIC connection from pool
 	session, pooled, err := pool.getConnection(ctx, serverAddress, tlsConfig, timeout)
 	if err != nil {
 		return QueryResult{Error: fmt.Errorf("doq failed to get connection for %s: %w", serverInfo.Address, err)}
 	}
-
-	// Return pooled connection, or close temporary one.
 	defer func() {
 		if pooled {
 			pool.returnConnection(session)
@@ -530,41 +531,9 @@ func performDoQQuery(ctx context.Context, serverInfo config.ServerInfo, domain s
 		_ = session.CloseWithError(0, "temporary session complete")
 	}()
 
-	// Open stream
-	stream, err := session.OpenStreamSync(ctx)
+	respBuf, err := exchangeDoQStream(ctx, session, packedMsg)
 	if err != nil {
-		return QueryResult{Error: fmt.Errorf("doq failed to open stream: %w", err)}
-	}
-
-	defer stream.CancelRead(0)
-	defer stream.CancelWrite(0)
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = stream.SetDeadline(deadline)
-	}
-	stopCancel := context.AfterFunc(ctx, func() { stream.CancelRead(0); stream.CancelWrite(0) })
-	defer stopCancel()
-	// Write query with length prefix
-	lenPrefix := []byte{byte(len(packedMsg) >> 8), byte(len(packedMsg))}
-	if _, err = stream.Write(append(lenPrefix, packedMsg...)); err != nil {
-		stream.CancelRead(0) // Cancel reading if write fails
-		return QueryResult{Error: fmt.Errorf("doq failed to write query: %w", err)}
-	}
-	_ = stream.Close() // Close write side
-
-	// Read response length prefix (RFC 9250 2-octet length field: 0..65535)
-	lenBuf := make([]byte, 2)
-	if _, err = io.ReadFull(stream, lenBuf); err != nil {
-		return QueryResult{Error: fmt.Errorf("doq failed to read length prefix: %w", err)}
-	}
-	respLen := int(lenBuf[0])<<8 | int(lenBuf[1])
-	if respLen == 0 {
-		return QueryResult{Error: &ResponseValidationError{Reason: "doq response length is zero"}}
-	}
-
-	// Read response body
-	respBuf := make([]byte, respLen)
-	if _, err = io.ReadFull(stream, respBuf); err != nil {
-		return QueryResult{Error: fmt.Errorf("doq failed to read response body: %w", err)}
+		return QueryResult{Error: err}
 	}
 	latency := time.Since(startTime)
 
@@ -577,6 +546,44 @@ func performDoQQuery(ctx context.Context, serverInfo config.ServerInfo, domain s
 	}
 
 	return QueryResult{Latency: latency, Response: response, Error: nil}
+}
+
+// exchangeDoQStream sends a length-prefixed DNS query over a new QUIC stream
+// and returns the raw DNS response payload (RFC 9250).
+func exchangeDoQStream(ctx context.Context, session *quic.Conn, packedMsg []byte) ([]byte, error) {
+	stream, err := session.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("doq failed to open stream: %w", err)
+	}
+	defer stream.CancelRead(0)
+	defer stream.CancelWrite(0)
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = stream.SetDeadline(deadline)
+	}
+	stopCancel := context.AfterFunc(ctx, func() { stream.CancelRead(0); stream.CancelWrite(0) })
+	defer stopCancel()
+
+	lenPrefix := []byte{byte(len(packedMsg) >> 8), byte(len(packedMsg))}
+	if _, err = stream.Write(append(lenPrefix, packedMsg...)); err != nil {
+		return nil, fmt.Errorf("doq failed to write query: %w", err)
+	}
+	_ = stream.Close() // Close write side
+
+	// Read response length prefix (RFC 9250 2-octet length field: 0..65535)
+	lenBuf := make([]byte, 2)
+	if _, err = io.ReadFull(stream, lenBuf); err != nil {
+		return nil, fmt.Errorf("doq failed to read length prefix: %w", err)
+	}
+	respLen := int(lenBuf[0])<<8 | int(lenBuf[1])
+	if respLen == 0 {
+		return nil, &ResponseValidationError{Reason: "doq response length is zero"}
+	}
+
+	respBuf := make([]byte, respLen)
+	if _, err = io.ReadFull(stream, respBuf); err != nil {
+		return nil, fmt.Errorf("doq failed to read response body: %w", err)
+	}
+	return respBuf, nil
 }
 
 // performQuery executes a DNS query with proper dependency injection for HTTP clients.
@@ -725,6 +732,38 @@ func (b *Benchmarker) Run(ctx context.Context) *analysis.BenchmarkResults {
 	return b.Results
 }
 
+func (b *Benchmarker) effectiveConcurrency() int {
+	return max(b.Config.Concurrency, 1)
+}
+
+// runJobs executes a batch of query jobs concurrently with bounded workers and
+// passes every completed result to handle on the caller's goroutine.
+func (b *Benchmarker) runJobs(ctx context.Context, jobList []queryJob, handle func(queryJobResult)) {
+	if len(jobList) == 0 {
+		return
+	}
+	jobs := make(chan queryJob, len(jobList))
+	resultsChan := make(chan queryJobResult, len(jobList))
+	var wg sync.WaitGroup
+
+	concurrency := min(b.effectiveConcurrency(), len(jobList))
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go b.queryWorker(ctx, &wg, jobs, resultsChan)
+	}
+	for _, job := range jobList {
+		jobs <- job
+	}
+	close(jobs)
+
+	wg.Wait()
+	close(resultsChan)
+
+	for res := range resultsChan {
+		handle(res)
+	}
+}
+
 // warmUp sends one unscored query for the cached domain to every endpoint and
 // returns how many were sent. Without it, the first cached sample of each
 // endpoint pays for the DoH/DoQ handshake (later samples reuse the connection)
@@ -740,11 +779,7 @@ func (b *Benchmarker) warmUp(ctx context.Context, servers []config.ServerInfo) i
 	if qType == 0 {
 		qType = dns.TypeA
 	}
-	concurrency := b.Config.Concurrency
-	if concurrency <= 0 {
-		concurrency = 1
-	}
-	sem := make(chan struct{}, concurrency)
+	sem := make(chan struct{}, b.effectiveConcurrency())
 	var sent atomic.Int64
 	var wg sync.WaitGroup
 	for _, server := range servers {
@@ -771,21 +806,12 @@ func (b *Benchmarker) warmUp(ctx context.Context, servers []config.ServerInfo) i
 	return int(sent.Load())
 }
 
-// calculateLatencyQueryCounts determines the number of cached and uncached queries.
+// calculateLatencyQueryCounts determines the number of cached and uncached queries,
+// splitting roughly evenly and favoring uncached when totalQueries is odd.
 func calculateLatencyQueryCounts(totalQueries int) (numCached, numUncached int) {
 	if totalQueries < 1 {
 		return 0, 0
 	}
-	if totalQueries == 1 {
-		return 0, 1
-	}
-	if totalQueries == 2 {
-		return 1, 1
-	}
-	if totalQueries == 3 {
-		return 1, 2
-	}
-	// For 4 or more, split roughly evenly, prioritizing uncached if odd.
 	numCached = totalQueries / 2
 	numUncached = totalQueries - numCached
 	return numCached, numUncached
@@ -796,26 +822,8 @@ func (b *Benchmarker) runLatencyBenchmark(ctx context.Context, servers []config.
 	numCached, numUncached := calculateLatencyQueryCounts(b.Config.NumQueries)
 	totalLatencyJobsPerServer := numCached + numUncached
 	totalLatencyJobs := len(servers) * totalLatencyJobsPerServer
-
 	if totalLatencyJobs == 0 {
 		return
-	}
-
-	jobs := make(chan queryJob, totalLatencyJobs)
-	resultsChan := make(chan queryJobResult, totalLatencyJobs)
-	var wg sync.WaitGroup
-
-	concurrency := b.Config.Concurrency
-	if concurrency <= 0 {
-		concurrency = 1
-	}
-	if concurrency > totalLatencyJobs {
-		concurrency = totalLatencyJobs
-	}
-
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go b.queryWorker(ctx, &wg, jobs, resultsChan)
 	}
 
 	qType := dns.StringToType[strings.ToUpper(b.Config.QueryType)]
@@ -825,8 +833,7 @@ func (b *Benchmarker) runLatencyBenchmark(ctx context.Context, servers []config.
 	cachedDomain := b.Config.Domain
 
 	for _, server := range servers {
-		serverKey := server.String()
-		serverResult := b.Results.Results[serverKey]
+		serverResult := b.Results.Results[server.String()]
 		serverResult.TotalQueries = totalLatencyJobsPerServer
 		serverResult.CachedLatencies = make([]time.Duration, 0, numCached)
 		serverResult.UncachedLatencies = make([]time.Duration, 0, numUncached)
@@ -850,25 +857,19 @@ func (b *Benchmarker) runLatencyBenchmark(ctx context.Context, servers []config.
 	}
 	hash := sha256.Sum256([]byte(fmt.Sprintf("%d\n%s", qType, strings.Join(corpus, "\n"))))
 	b.Results.Metadata.CorpusID = fmt.Sprintf("sha256:%x", hash)
+
+	jobList := make([]queryJob, 0, totalLatencyJobs)
 	for i := 0; i < totalLatencyJobsPerServer; i++ {
 		for _, server := range servers {
 			if i < numCached {
-				jobs <- queryJob{serverInfo: server, domain: cachedDomain, qType: qType, queryType: analysis.Cached}
+				jobList = append(jobList, queryJob{serverInfo: server, domain: cachedDomain, qType: qType, queryType: analysis.Cached})
 			} else {
 				uncachedDomain := endpointQueryName(corpus[i], uncachedQuerySuffix, server)
-				jobs <- queryJob{serverInfo: server, domain: uncachedDomain, qType: qType, queryType: analysis.Uncached}
+				jobList = append(jobList, queryJob{serverInfo: server, domain: uncachedDomain, qType: qType, queryType: analysis.Uncached})
 			}
 		}
 	}
-	close(jobs)
-
-	wg.Wait()
-	close(resultsChan)
-
-	// Collect latency results
-	for res := range resultsChan {
-		b.processLatencyResult(res)
-	}
+	b.runJobs(ctx, jobList, b.processLatencyResult)
 }
 
 // processLatencyResult updates the benchmark results based on a single latency query job result.
@@ -994,38 +995,7 @@ func (b *Benchmarker) runChecksConcurrently(ctx context.Context, servers []confi
 	if len(checkJobsList) == 0 {
 		return // No checks enabled
 	}
-
-	jobs := make(chan queryJob, len(checkJobsList))
-	resultsChan := make(chan queryJobResult, len(checkJobsList))
-	var wg sync.WaitGroup
-
-	concurrency := b.Config.Concurrency
-	if concurrency <= 0 {
-		concurrency = 1
-	}
-	if concurrency > len(checkJobsList) {
-		concurrency = len(checkJobsList)
-	}
-
-	// Start check workers
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go b.queryWorker(ctx, &wg, jobs, resultsChan)
-	}
-
-	// Distribute check jobs
-	for _, job := range checkJobsList {
-		jobs <- job
-	}
-	close(jobs)
-
-	wg.Wait()
-	close(resultsChan)
-
-	// Process check results
-	for res := range resultsChan {
-		b.processCheckResult(res)
-	}
+	b.runJobs(ctx, checkJobsList, b.processCheckResult)
 	b.finalizeRebinding(servers)
 }
 
@@ -1053,77 +1023,102 @@ func (b *Benchmarker) processCheckResult(res queryJobResult) {
 	if serverResult.Checks == nil {
 		serverResult.Checks = initialCheckStates(b.Config, res.serverInfo)
 	}
-	// Update results based on check type
+
 	switch res.checkType {
 	case "dnssec", "dnssec-control":
-		evidence := b.evidenceFor(serverKey)
-		result := res.result
-		if res.checkType == "dnssec" {
-			evidence.dnssecBogus = &result
-		} else {
-			evidence.dnssecControl = &result
-		}
-		serverResult.SupportsDNSSEC = combineDNSSECEvidence(evidence.dnssecBogus, evidence.dnssecControl)
-		serverResult.Checks["dnssec"] = analysis.StateFromBool(serverResult.SupportsDNSSEC, false)
+		b.recordDNSSECResult(serverKey, serverResult, res)
 	case "nxdomain":
-		value := checkNXDOMAINHijack(res.result)
-		serverResult.NXDOMAINProbes++
-		if value == nil {
-			serverResult.NXDOMAINInconclusive = true
-		}
-		if value != nil && *value {
-			serverResult.HijacksNXDOMAIN = boolPtr(true)
-		} else if serverResult.HijacksNXDOMAIN == nil || !*serverResult.HijacksNXDOMAIN {
-			if serverResult.NXDOMAINProbes >= 2 && !serverResult.NXDOMAINInconclusive {
-				serverResult.HijacksNXDOMAIN = boolPtr(false)
-			}
-		}
-		serverResult.Checks["nxdomain"] = analysis.StateFromBool(serverResult.HijacksNXDOMAIN, true)
+		recordNXDOMAINResult(serverResult, res)
 	case "rebinding":
-		// Combined across servers in finalizeRebinding.
-		evidence := b.evidenceFor(serverKey)
-		if evidence.rebinding == nil {
-			evidence.rebinding = map[uint16]analysis.CheckState{}
-		}
-		evidence.rebinding[res.qType] = analysis.StateFromBool(checkRebindingProtection(res.result), false)
+		b.recordRebindingResult(serverKey, res)
 	case "filtering":
-		state := analysis.Inconclusive
-		if conclusiveResponse(res.result) && res.result.Response.Rcode == dns.RcodeSuccess && len(res.result.Response.Answer) > 0 {
-			state = analysis.Fail
-			for _, rr := range res.result.Response.Answer {
-				if a, ok := rr.(*dns.A); ok && a.A.IsUnspecified() {
-					state = analysis.Pass
-				}
-			}
-		}
-		serverResult.FilteringProbes++
-		serverResult.FilteringStates = append(serverResult.FilteringStates, state)
-		serverResult.Checks["filtering"] = combineProbeStates(serverResult.FilteringStates, len(res.serverInfo.FilteringProbeDomains))
+		recordFilteringResult(serverResult, res)
 	case "accuracy":
-		evidence := b.evidenceFor(serverKey)
-		if evidence.accuracy == nil {
-			evidence.accuracy = map[uint16]*bool{}
-		}
-		evidence.accuracy[res.qType] = checkResponseAccuracy(res.result, b.Config.AccuracyCheckIP)
-		serverResult.IsAccurate = combineAccuracyEvidence(evidence.accuracy)
-		serverResult.Checks["accuracy"] = analysis.StateFromBool(serverResult.IsAccurate, false)
+		b.recordAccuracyResult(serverKey, serverResult, res)
 	case "dotcom":
-		// The probe name does not exist, so NXDOMAIN is the only correct answer.
-		// A fast SERVFAIL or REFUSED is a failure, not a latency sample. Errors
-		// and truncation stay inconclusive. Either way the server's score is
-		// +Inf (see analysis.computeScore) and it is not recommended (see
-		// output.findBestServer), so a failed probe cannot improve its standing
-		// by dropping out of the score. Only a probe that was never sent
-		// (skipped above) is left out of the score.
-		if conclusiveResponse(res.result) {
-			if res.result.Response.Rcode == dns.RcodeNameError {
-				latency := res.result.Latency
-				serverResult.DotcomLatency = &latency
-				serverResult.Checks["dotcom"] = analysis.Pass
-			} else {
-				serverResult.Checks["dotcom"] = analysis.Fail
+		recordDotcomResult(serverResult, res)
+	}
+}
+
+func (b *Benchmarker) recordDNSSECResult(serverKey string, serverResult *analysis.ServerResult, res queryJobResult) {
+	evidence := b.evidenceFor(serverKey)
+	result := res.result
+	if res.checkType == "dnssec" {
+		evidence.dnssecBogus = &result
+	} else {
+		evidence.dnssecControl = &result
+	}
+	serverResult.SupportsDNSSEC = combineDNSSECEvidence(evidence.dnssecBogus, evidence.dnssecControl)
+	serverResult.Checks["dnssec"] = analysis.StateFromBool(serverResult.SupportsDNSSEC, false)
+}
+
+func recordNXDOMAINResult(serverResult *analysis.ServerResult, res queryJobResult) {
+	value := checkNXDOMAINHijack(res.result)
+	serverResult.NXDOMAINProbes++
+	if value == nil {
+		serverResult.NXDOMAINInconclusive = true
+	}
+	if value != nil && *value {
+		serverResult.HijacksNXDOMAIN = boolPtr(true)
+	} else if serverResult.HijacksNXDOMAIN == nil || !*serverResult.HijacksNXDOMAIN {
+		if serverResult.NXDOMAINProbes >= 2 && !serverResult.NXDOMAINInconclusive {
+			serverResult.HijacksNXDOMAIN = boolPtr(false)
+		}
+	}
+	serverResult.Checks["nxdomain"] = analysis.StateFromBool(serverResult.HijacksNXDOMAIN, true)
+}
+
+// recordRebindingResult stores a single rebinding probe; probes are combined
+// across servers in finalizeRebinding.
+func (b *Benchmarker) recordRebindingResult(serverKey string, res queryJobResult) {
+	evidence := b.evidenceFor(serverKey)
+	if evidence.rebinding == nil {
+		evidence.rebinding = map[uint16]analysis.CheckState{}
+	}
+	evidence.rebinding[res.qType] = analysis.StateFromBool(checkRebindingProtection(res.result), false)
+}
+
+func recordFilteringResult(serverResult *analysis.ServerResult, res queryJobResult) {
+	state := analysis.Inconclusive
+	if conclusiveResponse(res.result) && res.result.Response.Rcode == dns.RcodeSuccess && len(res.result.Response.Answer) > 0 {
+		state = analysis.Fail
+		for _, rr := range res.result.Response.Answer {
+			if a, ok := rr.(*dns.A); ok && a.A.IsUnspecified() {
+				state = analysis.Pass
 			}
 		}
+	}
+	serverResult.FilteringStates = append(serverResult.FilteringStates, state)
+	serverResult.Checks["filtering"] = combineProbeStates(serverResult.FilteringStates, len(res.serverInfo.FilteringProbeDomains))
+}
+
+func (b *Benchmarker) recordAccuracyResult(serverKey string, serverResult *analysis.ServerResult, res queryJobResult) {
+	evidence := b.evidenceFor(serverKey)
+	if evidence.accuracy == nil {
+		evidence.accuracy = map[uint16]*bool{}
+	}
+	evidence.accuracy[res.qType] = checkResponseAccuracy(res.result, b.Config.AccuracyCheckIP)
+	serverResult.IsAccurate = combineAccuracyEvidence(evidence.accuracy)
+	serverResult.Checks["accuracy"] = analysis.StateFromBool(serverResult.IsAccurate, false)
+}
+
+func recordDotcomResult(serverResult *analysis.ServerResult, res queryJobResult) {
+	// The probe name does not exist, so NXDOMAIN is the only correct answer.
+	// A fast SERVFAIL or REFUSED is a failure, not a latency sample. Errors
+	// and truncation stay inconclusive. Either way the server's score is
+	// +Inf (see analysis.computeScore) and it is not recommended (see
+	// output.findBestServer), so a failed probe cannot improve its standing
+	// by dropping out of the score. Only a probe that was never sent
+	// (skipped above) is left out of the score.
+	if !conclusiveResponse(res.result) {
+		return
+	}
+	if res.result.Response.Rcode == dns.RcodeNameError {
+		latency := res.result.Latency
+		serverResult.DotcomLatency = &latency
+		serverResult.Checks["dotcom"] = analysis.Pass
+	} else {
+		serverResult.Checks["dotcom"] = analysis.Fail
 	}
 }
 

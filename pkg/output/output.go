@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,8 +41,7 @@ func (e *errWriter) Write(p []byte) (int, error) {
 // writer. It returns the first write error, so a full disk or failed file
 // system does not silently produce a truncated report.
 func PrintConsoleResults(writer io.Writer, results *analysis.BenchmarkResults, cfg *config.Config) error {
-	serverResults := getServerResultsSlice(results)
-	sortServerResults(serverResults)
+	serverResults := sortedServerResults(results)
 
 	out := &errWriter{w: writer}
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
@@ -69,8 +70,7 @@ func PrintConsoleResults(writer io.Writer, results *analysis.BenchmarkResults, c
 
 // WriteCSVResults formats and writes the benchmark results to the given writer in CSV format.
 func WriteCSVResults(writer io.Writer, results *analysis.BenchmarkResults, cfg *config.Config) error {
-	serverResults := getServerResultsSlice(results)
-	sortServerResults(serverResults)
+	serverResults := sortedServerResults(results)
 
 	csvWriter := csv.NewWriter(writer)
 
@@ -91,12 +91,11 @@ func WriteCSVResults(writer io.Writer, results *analysis.BenchmarkResults, cfg *
 
 // WriteJSONResults formats and writes the benchmark results to the given writer in JSON format.
 func WriteJSONResults(writer io.Writer, results *analysis.BenchmarkResults, cfg *config.Config) error {
-	serverResults := getServerResultsSlice(results)
-	sortServerResults(serverResults)
+	serverResults := sortedServerResults(results)
 
 	outputResults := make([]JSONServerResult, 0, len(serverResults))
 	for _, res := range serverResults {
-		outputResults = append(outputResults, buildJSONResult(res, cfg))
+		outputResults = append(outputResults, buildJSONResult(res))
 	}
 
 	var meta analysis.RunMetadata
@@ -112,6 +111,13 @@ func WriteJSONResults(writer io.Writer, results *analysis.BenchmarkResults, cfg 
 }
 
 // --- Helper Functions ---
+
+// sortedServerResults extracts and deterministically sorts results for output.
+func sortedServerResults(results *analysis.BenchmarkResults) []*analysis.ServerResult {
+	serverResults := getServerResultsSlice(results)
+	sortServerResults(serverResults)
+	return serverResults
+}
 
 // isRankableScore reports whether score is a finite composite score that can
 // be ranked and serialized to JSON/CSV/console. NaN and +/-Inf are unrankable.
@@ -331,7 +337,7 @@ type JSONServerResult struct {
 
 // buildJSONResult transforms a ServerResult into a JSONServerResult.
 // It prepares the data for JSON output, converting relevant fields to the JSONServerResult structure.
-func buildJSONResult(res *analysis.ServerResult, cfg *config.Config) JSONServerResult {
+func buildJSONResult(res *analysis.ServerResult) JSONServerResult {
 	jsonRes := JSONServerResult{
 		ExtendedDNSErrors: res.ExtendedDNSErrors, PolicyResponses: res.PolicyResponses,
 		Metadata: res.Metadata, ComparisonGroup: res.ComparisonGroup(), Checks: res.Checks, TruncatedResponses: res.TruncatedResponses,
@@ -360,25 +366,12 @@ func buildJSONResult(res *analysis.ServerResult, cfg *config.Config) JSONServerR
 	if jsonRes.Checks == nil {
 		jsonRes.Checks = map[string]analysis.CheckState{}
 	}
-	if len(res.CachedLatencies) > 0 {
-		avgMs := float64(res.AvgCachedLatency.Microseconds()) / 1000.0
-		jsonRes.AvgCachedLatencyMs = &avgMs
-	}
-	if len(res.CachedLatencies) > 1 {
-		stdDevMs := float64(res.StdDevCachedLatency.Microseconds()) / 1000.0
-		jsonRes.StdDevCachedLatencyMs = &stdDevMs
-	}
-	if len(res.UncachedLatencies) > 0 {
-		avgMs := float64(res.AvgUncachedLatency.Microseconds()) / 1000.0
-		jsonRes.AvgUncachedLatencyMs = &avgMs
-	}
-	if len(res.UncachedLatencies) > 1 {
-		stdDevMs := float64(res.StdDevUncachedLatency.Microseconds()) / 1000.0
-		jsonRes.StdDevUncachedLatencyMs = &stdDevMs
-	}
+	jsonRes.AvgCachedLatencyMs = durationMillisPtr(res.AvgCachedLatency, len(res.CachedLatencies) > 0)
+	jsonRes.StdDevCachedLatencyMs = durationMillisPtr(res.StdDevCachedLatency, len(res.CachedLatencies) > 1)
+	jsonRes.AvgUncachedLatencyMs = durationMillisPtr(res.AvgUncachedLatency, len(res.UncachedLatencies) > 0)
+	jsonRes.StdDevUncachedLatencyMs = durationMillisPtr(res.StdDevUncachedLatency, len(res.UncachedLatencies) > 1)
 	if res.DotcomLatency != nil {
-		dotcomMs := float64(res.DotcomLatency.Microseconds()) / 1000.0
-		jsonRes.DotcomLatencyMs = &dotcomMs
+		jsonRes.DotcomLatencyMs = durationMillisPtr(*res.DotcomLatency, true)
 	}
 	if isRankableScore(res.Score) {
 		score := res.Score
@@ -393,11 +386,6 @@ func nonNil[T any](s []T) []T {
 		return []T{}
 	}
 	return s
-}
-
-// printSingleGroupSummary prints a concluding recommendation across results.
-func printSingleGroupSummary(writer io.Writer, results []*analysis.ServerResult, cfg *config.Config) {
-	printConclusion(writer, "\n--- Conclusion ---", results, cfg)
 }
 
 // printConclusion prints the recommendation block under the given heading.
@@ -552,22 +540,32 @@ func formatReliability(res *analysis.ServerResult) string {
 	return fmt.Sprintf("%.1f%%", res.Reliability)
 }
 
+// durationMillis converts a duration to milliseconds at microsecond resolution.
+func durationMillis(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000.0
+}
+
+func durationMillisPtr(d time.Duration, ok bool) *float64 {
+	if !ok {
+		return nil
+	}
+	ms := durationMillis(d)
+	return &ms
+}
+
 // formatLatency formats a latency duration for console output.
 // It returns "N/A" if there were no successful queries, or the latency in milliseconds with one decimal place.
 func formatLatency(latency time.Duration, hasSuccess bool) string {
 	if !hasSuccess {
 		return "N/A"
 	}
-	return fmt.Sprintf("%.1f ms", float64(latency.Microseconds())/1000.0)
+	return fmt.Sprintf("%.1f ms", durationMillis(latency))
 }
 
 // formatStdDev formats a standard deviation duration for console output.
 // It returns "N/A" if there's not enough data (less than 2 data points), or the std dev in milliseconds.
 func formatStdDev(stdDev time.Duration, hasEnoughData bool) string {
-	if !hasEnoughData {
-		return "N/A"
-	}
-	return fmt.Sprintf("%.1f ms", float64(stdDev.Microseconds())/1000.0)
+	return formatLatency(stdDev, hasEnoughData)
 }
 
 // formatScoreCSV formats a composite score for CSV output.
@@ -620,7 +618,7 @@ func formatDurationPointer(d *time.Duration) string {
 	if d == nil {
 		return "N/A"
 	}
-	return fmt.Sprintf("%.1f ms", float64(d.Microseconds())/1000.0)
+	return formatLatency(*d, true)
 }
 
 // formatBoolPointer formats a boolean pointer for console output.
@@ -641,7 +639,7 @@ func formatMillisFloat(d time.Duration, applicable bool) string {
 	if !applicable { // Allow 0.000 ms if applicable
 		return "N/A"
 	}
-	return fmt.Sprintf("%.3f", float64(d.Microseconds())/1000.0)
+	return fmt.Sprintf("%.3f", durationMillis(d))
 }
 
 // formatMillisFloatPointer formats a duration pointer to milliseconds as a float string for CSV.
@@ -650,7 +648,7 @@ func formatMillisFloatPointer(d *time.Duration) string {
 	if d == nil {
 		return "N/A"
 	}
-	return fmt.Sprintf("%.3f", float64(d.Microseconds())/1000.0)
+	return formatMillisFloat(*d, true)
 }
 
 // formatBoolPointerCSV formats a boolean pointer for CSV output.
@@ -712,12 +710,12 @@ func printSummary(writer io.Writer, results []*analysis.ServerResult, cfg *confi
 		policyGroups[res.ComparisonGroup()] = append(policyGroups[res.ComparisonGroup()], res)
 	}
 	if len(rankingGroups) == 0 {
-		printSingleGroupSummary(writer, uncatalogued, cfg)
+		printConclusion(writer, "\n--- Conclusion ---", uncatalogued, cfg)
 		return
 	}
 
 	_, _ = fmt.Fprintln(writer, "\n--- Recommendations by transport and IP family ---")
-	for _, key := range sortedKeys(rankingGroups) {
+	for _, key := range slices.Sorted(maps.Keys(rankingGroups)) {
 		group := rankingGroups[key]
 		best := findBestServer(group, cfg)
 		if best != nil {
@@ -729,7 +727,7 @@ func printSummary(writer io.Writer, results []*analysis.ServerResult, cfg *confi
 	}
 
 	headerPrinted := false
-	for _, key := range sortedKeys(policyGroups) {
+	for _, key := range slices.Sorted(maps.Keys(policyGroups)) {
 		group := policyGroups[key]
 		if len(group) < 2 {
 			continue
@@ -778,15 +776,6 @@ func rebindingUnverified(results []*analysis.ServerResult, cfg *config.Config) b
 		}
 	}
 	return true
-}
-
-func sortedKeys(groups map[string][]*analysis.ServerResult) []string {
-	keys := make([]string, 0, len(groups))
-	for key := range groups {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 func catalogVersion(results *analysis.BenchmarkResults) string {

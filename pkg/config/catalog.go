@@ -39,6 +39,29 @@ func addressFamily(host string) string {
 
 // LoadServers applies catalogue selection or legacy file input and system DNS.
 func (cfg *Config) LoadServers() error {
+	transports, err := resolveSelectionTransports(cfg)
+	if err != nil {
+		return err
+	}
+	cfg.Servers = nil
+	if cfg.ServersFile != "" {
+		cfg.Servers, err = loadFileServers(cfg, transports)
+	} else {
+		cfg.Servers, err = loadCatalogServers(cfg, transports)
+	}
+	if err != nil {
+		return err
+	}
+	if cfg.IncludeSystemDNS {
+		cfg.Servers = appendSystemDNSServers(cfg, cfg.Servers, transports)
+	}
+	if len(cfg.Servers) == 0 {
+		return fmt.Errorf("no endpoints match the selection")
+	}
+	return nil
+}
+
+func resolveSelectionTransports(cfg *Config) ([]string, error) {
 	cfg.Preset = strings.ToLower(strings.TrimSpace(cfg.Preset))
 	if cfg.Preset == "" {
 		cfg.Preset = "legacy"
@@ -48,136 +71,150 @@ func (cfg *Config) LoadServers() error {
 		cfg.IPFamily = "auto"
 	}
 	if !slices.Contains([]string{"auto", "ipv4", "ipv6"}, cfg.IPFamily) {
-		return fmt.Errorf("unknown IP family %q", cfg.IPFamily)
+		return nil, fmt.Errorf("unknown IP family %q", cfg.IPFamily)
 	}
 	allTransports := []string{"udp", "tcp", "dot", "doh", "doq"}
 	transports := []string{"udp", "dot", "doh"}
 	if cfg.Preset == "extended" || cfg.Profiles != "" {
 		transports = allTransports
 	}
-	if cfg.Transports != "" {
-		rawTransports := strings.Split(cfg.Transports, ",")
-		transports = make([]string, 0, len(rawTransports))
-		for _, p := range rawTransports {
-			norm := strings.ToLower(strings.TrimSpace(p))
-			if !slices.Contains(allTransports, norm) {
-				return fmt.Errorf("unknown transport %q", p)
-			}
-			transports = append(transports, norm)
-		}
+	if cfg.Transports == "" {
+		return transports, nil
 	}
-	cfg.Servers = nil
-	if cfg.ServersFile != "" {
-		if cfg.Profiles != "" || cfg.Preset != "legacy" {
-			return fmt.Errorf("-f cannot be combined with catalogue profiles or presets")
+	rawTransports := strings.Split(cfg.Transports, ",")
+	transports = make([]string, 0, len(rawTransports))
+	for _, p := range rawTransports {
+		norm := strings.ToLower(strings.TrimSpace(p))
+		if !slices.Contains(allTransports, norm) {
+			return nil, fmt.Errorf("unknown transport %q", p)
 		}
-		entries, err := readServerStringsFromFile(cfg.ServersFile)
-		if err != nil {
-			return err
+		transports = append(transports, norm)
+	}
+	return transports, nil
+}
+
+func loadFileServers(cfg *Config, transports []string) ([]ServerInfo, error) {
+	if cfg.Profiles != "" || cfg.Preset != "legacy" {
+		return nil, fmt.Errorf("-f cannot be combined with catalogue profiles or presets")
+	}
+	entries, err := readServerStringsFromFile(cfg.ServersFile)
+	if err != nil {
+		return nil, err
+	}
+	parsed := parseAndDeduplicateServers(entries)
+	cfg.IncludeSystemDNS = false
+
+	var selected []ServerInfo
+	dropped := 0
+	for _, s := range parsed {
+		if cfg.Transports != "" && !slices.Contains(transports, string(s.Protocol)) {
+			dropped++
+			continue
 		}
-		cfg.Servers = parseAndDeduplicateServers(entries)
-		cfg.IncludeSystemDNS = false
-		var selected []ServerInfo
-		dropped := 0
-		for _, s := range cfg.Servers {
-			if cfg.Transports != "" && !slices.Contains(transports, string(s.Protocol)) {
+		if cfg.IPFamily != "auto" {
+			if s.IPFamily != "auto" && s.IPFamily != cfg.IPFamily {
 				dropped++
 				continue
 			}
-			if cfg.IPFamily != "auto" {
-				if s.IPFamily != "auto" && s.IPFamily != cfg.IPFamily {
-					dropped++
-					continue
-				}
-				s.IPFamily = cfg.IPFamily
+			s.IPFamily = cfg.IPFamily
+		}
+		selected = append(selected, s)
+	}
+	if dropped > 0 && len(selected) == 0 {
+		return nil, fmt.Errorf("no endpoints match the selection: all %d endpoint(s) from %s were skipped by -transports/-ip-family", dropped, cfg.ServersFile)
+	}
+	if dropped > 0 {
+		fmt.Fprintf(os.Stderr, "Warning: %d endpoint(s) from %s do not match -transports/-ip-family and were skipped.\n", dropped, cfg.ServersFile)
+	}
+	return selected, nil
+}
+
+func loadCatalogServers(cfg *Config, transports []string) ([]ServerInfo, error) {
+	c, err := catalog.Load()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.CheckFreshness(time.Now()); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: %v; resolver details may be out of date, consider upgrading dns-benchmark.\n", err)
+	}
+	profiles, err := c.Select(cfg.Preset, cfg.Profiles)
+	if err != nil {
+		return nil, err
+	}
+	family := cfg.IPFamily
+	if family == "auto" && cfg.Preset == "legacy" && cfg.Profiles == "" {
+		family = "ipv4"
+	}
+	var servers []ServerInfo
+	for _, p := range profiles {
+		for _, e := range p.Endpoints {
+			if !slices.Contains(transports, e.Protocol) || family != "auto" && family != e.Family {
+				continue
 			}
-			selected = append(selected, s)
-		}
-		if dropped > 0 && len(selected) == 0 {
-			return fmt.Errorf("no endpoints match the selection: all %d endpoint(s) from %s were skipped by -transports/-ip-family", dropped, cfg.ServersFile)
-		}
-		if dropped > 0 {
-			fmt.Fprintf(os.Stderr, "Warning: %d endpoint(s) from %s do not match -transports/-ip-family and were skipped.\n", dropped, cfg.ServersFile)
-		}
-		cfg.Servers = selected
-	} else {
-		c, err := catalog.Load()
-		if err != nil {
-			return err
-		}
-		if err := c.CheckFreshness(time.Now()); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: %v; resolver details may be out of date, consider upgrading dns-benchmark.\n", err)
-		}
-		profiles, err := c.Select(cfg.Preset, cfg.Profiles)
-		if err != nil {
-			return err
-		}
-		family := cfg.IPFamily
-		if family == "auto" && cfg.Preset == "legacy" && cfg.Profiles == "" {
-			family = "ipv4"
-		}
-		for _, p := range profiles {
-			for _, e := range p.Endpoints {
-				if !slices.Contains(transports, e.Protocol) || family != "auto" && family != e.Family {
-					continue
-				}
-				s := ServerInfo{
-					Address:  net.JoinHostPort(e.Address, strconv.Itoa(e.Port)),
-					Protocol: ProtocolType(e.Protocol),
-					Hostname: e.Address,
-					Metadata: catalog.Metadata{
-						FilteringProbeDomains: p.FilteringProbeDomains,
-						Provider:              p.Provider, Profile: p.ID, Roles: p.Roles,
-						FilteringPolicy: p.FilteringPolicy, ECS: p.ECS,
-						EndpointID: e.ID, IPFamily: e.Family, Transport: e.Protocol,
-						TLSServerName: e.TLSServerName, CatalogVersion: c.Version,
-						SourceURLs: p.SourceURLs,
-					},
-				}
-				if s.Protocol == DOH {
-					s.Address = e.URL
-					u, err := url.Parse(e.URL)
-					if err != nil {
-						return fmt.Errorf("catalogue endpoint %s: invalid DoH URL: %w", e.ID, err)
-					}
-					s.Hostname = u.Hostname()
-					s.DoHPath = u.Path
-				}
-				cfg.Servers = append(cfg.Servers, s)
+			s, err := catalogEndpointToServerInfo(c.Version, p, e)
+			if err != nil {
+				return nil, err
 			}
+			servers = append(servers, s)
 		}
 	}
-	if cfg.IncludeSystemDNS {
-		entries, err := systemDNSServers()
+	return servers, nil
+}
+
+func catalogEndpointToServerInfo(catalogVersion string, p catalog.ResolverProfile, e catalog.Endpoint) (ServerInfo, error) {
+	s := ServerInfo{
+		Address:  net.JoinHostPort(e.Address, strconv.Itoa(e.Port)),
+		Protocol: ProtocolType(e.Protocol),
+		Hostname: e.Address,
+		Metadata: catalog.Metadata{
+			FilteringProbeDomains: p.FilteringProbeDomains,
+			Provider:              p.Provider, Profile: p.ID, Roles: p.Roles,
+			FilteringPolicy: p.FilteringPolicy, ECS: p.ECS,
+			EndpointID: e.ID, IPFamily: e.Family, Transport: e.Protocol,
+			TLSServerName: e.TLSServerName, CatalogVersion: catalogVersion,
+			SourceURLs: p.SourceURLs,
+		},
+	}
+	if s.Protocol == DOH {
+		s.Address = e.URL
+		u, err := url.Parse(e.URL)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: Could not detect system DNS servers: %v\n", err)
+			return ServerInfo{}, fmt.Errorf("catalogue endpoint %s: invalid DoH URL: %w", e.ID, err)
 		}
-		if cfg.Transports == "" || slices.Contains(transports, "udp") {
-			// A system resolver that is also a selected catalogue endpoint
-			// (commonly 1.1.1.1 or 8.8.8.8) is benchmarked once, as the
-			// catalogue entry, rather than twice under two names.
-			selected := make(map[string]bool, len(cfg.Servers))
-			for _, s := range cfg.Servers {
-				selected[endpointKey(s)] = true
-			}
-			for _, s := range parseAndDeduplicateServers(entries) {
-				if cfg.IPFamily != "auto" && s.IPFamily != cfg.IPFamily {
-					continue
-				}
-				if selected[endpointKey(s)] {
-					continue
-				}
-				s.Provider = "system"
-				s.Profile = "system"
-				s.Roles = []string{"system"}
-				cfg.Servers = append(cfg.Servers, s)
-			}
+		s.Hostname = u.Hostname()
+		s.DoHPath = u.Path
+	}
+	return s, nil
+}
+
+func appendSystemDNSServers(cfg *Config, servers []ServerInfo, transports []string) []ServerInfo {
+	entries, err := systemDNSServers()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: Could not detect system DNS servers: %v\n", err)
+	}
+	if cfg.Transports != "" && !slices.Contains(transports, "udp") {
+		return servers
+	}
+	// A system resolver that is also a selected catalogue endpoint
+	// (commonly 1.1.1.1 or 8.8.8.8) is benchmarked once, as the
+	// catalogue entry, rather than twice under two names.
+	selected := make(map[string]bool, len(servers))
+	for _, s := range servers {
+		selected[endpointKey(s)] = true
+	}
+	for _, s := range parseAndDeduplicateServers(entries) {
+		if cfg.IPFamily != "auto" && s.IPFamily != cfg.IPFamily {
+			continue
 		}
+		if selected[endpointKey(s)] {
+			continue
+		}
+		s.Provider = "system"
+		s.Profile = "system"
+		s.Roles = []string{"system"}
+		servers = append(servers, s)
 	}
-	if len(cfg.Servers) == 0 {
-		return fmt.Errorf("no endpoints match the selection")
-	}
-	return nil
+	return servers
 }
 
 // systemDNSServers is a variable so tests can substitute resolv.conf contents.

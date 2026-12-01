@@ -387,7 +387,7 @@ func TestProbeEvidence(t *testing.T) {
 	b := NewBenchmarker(cfg)
 	defer b.Close()
 	assert.Empty(t, b.prepareCheckJobs([]config.ServerInfo{{Address: "fixture"}}), "no uncontrolled rebinding probe")
-	assert.Equal(t, analysis.Inconclusive, initialCheckStates(cfg)["rebinding"])
+	assert.Equal(t, analysis.Inconclusive, initialCheckStates(cfg, config.ServerInfo{})["rebinding"])
 }
 
 func TestTruncationIsNotScored(t *testing.T) {
@@ -1126,7 +1126,7 @@ func TestDotcomProbeStates(t *testing.T) {
 			assert.Equal(t, tt.wantLatency, result.DotcomLatency != nil)
 		})
 	}
-	assert.Equal(t, analysis.NotApplicable, initialCheckStates(&config.Config{})["dotcom"])
+	assert.Equal(t, analysis.NotApplicable, initialCheckStates(&config.Config{}, config.ServerInfo{})["dotcom"])
 }
 
 // TestRunResetsCheckEvidence checks that multi-probe evidence from one Run

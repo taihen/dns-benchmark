@@ -42,7 +42,7 @@ func newDoHClient(server config.ServerInfo, timeout time.Duration) *http.Client 
 	return &http.Client{Timeout: timeout, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-func initialCheckStates(cfg *config.Config, servers ...config.ServerInfo) map[string]analysis.CheckState {
+func initialCheckStates(cfg *config.Config, server config.ServerInfo) map[string]analysis.CheckState {
 	checks := map[string]analysis.CheckState{}
 	for name, enabled := range map[string]bool{"dnssec": cfg.CheckDNSSEC, "nxdomain": cfg.CheckNXDOMAIN, "rebinding": cfg.CheckRebinding, "accuracy": cfg.AccuracyCheckFile != "", "dotcom": cfg.CheckDotcom} {
 		checks[name] = analysis.NotApplicable
@@ -51,7 +51,7 @@ func initialCheckStates(cfg *config.Config, servers ...config.ServerInfo) map[st
 		}
 	}
 	checks["filtering"] = analysis.NotApplicable
-	if cfg.CheckFiltering && len(servers) > 0 && len(servers[0].FilteringProbeDomains) > 0 {
+	if cfg.CheckFiltering && len(server.FilteringProbeDomains) > 0 {
 		checks["filtering"] = analysis.Inconclusive
 	}
 	return checks

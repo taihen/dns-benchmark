@@ -115,81 +115,122 @@ func (c *Catalog) Validate() error {
 	}
 	ids := map[string]bool{}
 	for _, p := range c.Profiles {
-		if p.ID == "" || ids[p.ID] {
-			return fmt.Errorf("duplicate or empty profile ID %q", p.ID)
+		if err := validateProfile(p, ids); err != nil {
+			return err
 		}
-		ids[p.ID] = true
-		if p.Provider == "" || p.DisplayName == "" || len(p.Roles) == 0 || p.FilteringPolicy == "" || p.ECS == "" || p.DNSSECClaim == "" || len(p.SourceURLs) == 0 || len(p.Endpoints) == 0 || len(p.Protocols) == 0 {
-			return fmt.Errorf("incomplete metadata for %s", p.ID)
+	}
+	return nil
+}
+
+func validateProfile(p ResolverProfile, ids map[string]bool) error {
+	if p.ID == "" || ids[p.ID] {
+		return fmt.Errorf("duplicate or empty profile ID %q", p.ID)
+	}
+	ids[p.ID] = true
+	if !hasRequiredProfileMetadata(p) {
+		return fmt.Errorf("incomplete metadata for %s", p.ID)
+	}
+	for _, role := range p.Roles {
+		if !slices.Contains(validRoles, role) {
+			return fmt.Errorf("unknown role %q for %s", role, p.ID)
 		}
-		for _, role := range p.Roles {
-			if !slices.Contains(validRoles, role) {
-				return fmt.Errorf("unknown role %q for %s", role, p.ID)
-			}
+	}
+	if !validFilteringPolicy(p.FilteringPolicy) {
+		return fmt.Errorf("unknown filtering policy %q for %s", p.FilteringPolicy, p.ID)
+	}
+	if !slices.Contains(validECS, p.ECS) {
+		return fmt.Errorf("unknown ECS value %q for %s", p.ECS, p.ID)
+	}
+	if !slices.Contains(validDNSSECClaims, p.DNSSECClaim) {
+		return fmt.Errorf("unknown DNSSEC claim %q for %s", p.DNSSECClaim, p.ID)
+	}
+	if p.Status != "active" && p.Status != "deprecated" {
+		return fmt.Errorf("invalid status for %s", p.ID)
+	}
+	if _, err := time.Parse("2006-01-02", p.LastVerified); err != nil {
+		return fmt.Errorf("invalid verification date for %s", p.ID)
+	}
+	for _, source := range p.SourceURLs {
+		u, err := url.Parse(source)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+			return fmt.Errorf("invalid source for %s", p.ID)
 		}
-		if !validFilteringPolicy(p.FilteringPolicy) {
-			return fmt.Errorf("unknown filtering policy %q for %s", p.FilteringPolicy, p.ID)
+	}
+	for _, protocol := range p.Protocols {
+		if !slices.Contains([]string{"udp", "tcp", "dot", "doh", "doq"}, protocol) {
+			return fmt.Errorf("unsupported protocol %s", protocol)
 		}
-		if !slices.Contains(validECS, p.ECS) {
-			return fmt.Errorf("unknown ECS value %q for %s", p.ECS, p.ID)
+	}
+	for _, e := range p.Endpoints {
+		if err := validateEndpoint(p, e, ids); err != nil {
+			return err
 		}
-		if !slices.Contains(validDNSSECClaims, p.DNSSECClaim) {
-			return fmt.Errorf("unknown DNSSEC claim %q for %s", p.DNSSECClaim, p.ID)
+	}
+	return nil
+}
+
+func hasRequiredProfileMetadata(p ResolverProfile) bool {
+	return p.Provider != "" &&
+		p.DisplayName != "" &&
+		len(p.Roles) > 0 &&
+		p.FilteringPolicy != "" &&
+		p.ECS != "" &&
+		p.DNSSECClaim != "" &&
+		len(p.SourceURLs) > 0 &&
+		len(p.Endpoints) > 0 &&
+		len(p.Protocols) > 0
+}
+
+func validateEndpoint(p ResolverProfile, e Endpoint, ids map[string]bool) error {
+	if e.ID == "" || ids[e.ID] {
+		return fmt.Errorf("duplicate or empty endpoint ID %q", e.ID)
+	}
+	ids[e.ID] = true
+	if !slices.Contains(p.Protocols, e.Protocol) {
+		return fmt.Errorf("undocumented protocol for %s", e.ID)
+	}
+	if e.Port < 1 || e.Port > 65535 {
+		return fmt.Errorf("invalid port for %s", e.ID)
+	}
+	if !validEndpointAddress(e) {
+		return fmt.Errorf("invalid address/family for %s", e.ID)
+	}
+	if e.Protocol == "dot" || e.Protocol == "doq" || e.Protocol == "doh" {
+		if !validName(e.TLSServerName) {
+			return fmt.Errorf("invalid TLS name for %s", e.ID)
 		}
-		if p.Status != "active" && p.Status != "deprecated" {
-			return fmt.Errorf("invalid status for %s", p.ID)
+	}
+	if e.Protocol == "doh" {
+		return validateDoHURL(e)
+	}
+	return nil
+}
+
+func validEndpointAddress(e Endpoint) bool {
+	if e.Family != "ipv4" && e.Family != "ipv6" {
+		return false
+	}
+	if e.Protocol == "doh" {
+		return e.Address == ""
+	}
+	ip := net.ParseIP(e.Address)
+	return ip != nil && (ip.To4() != nil) == (e.Family == "ipv4")
+}
+
+func validateDoHURL(e Endpoint) error {
+	u, err := url.Parse(e.URL)
+	if err != nil || u.Scheme != "https" || u.Hostname() != e.TLSServerName || u.Path == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+		return fmt.Errorf("invalid DoH URL for %s", e.ID)
+	}
+	urlPort := 443
+	if u.Port() != "" {
+		urlPort, err = strconv.Atoi(u.Port())
+		if err != nil {
+			return fmt.Errorf("invalid DoH URL port for %s", e.ID)
 		}
-		if _, err := time.Parse("2006-01-02", p.LastVerified); err != nil {
-			return fmt.Errorf("invalid verification date for %s", p.ID)
-		}
-		for _, source := range p.SourceURLs {
-			u, err := url.Parse(source)
-			if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-				return fmt.Errorf("invalid source for %s", p.ID)
-			}
-		}
-		for _, protocol := range p.Protocols {
-			if !slices.Contains([]string{"udp", "tcp", "dot", "doh", "doq"}, protocol) {
-				return fmt.Errorf("unsupported protocol %s", protocol)
-			}
-		}
-		for _, e := range p.Endpoints {
-			if e.ID == "" || ids[e.ID] {
-				return fmt.Errorf("duplicate or empty endpoint ID %q", e.ID)
-			}
-			ids[e.ID] = true
-			if !slices.Contains(p.Protocols, e.Protocol) {
-				return fmt.Errorf("undocumented protocol for %s", e.ID)
-			}
-			if e.Port < 1 || e.Port > 65535 {
-				return fmt.Errorf("invalid port for %s", e.ID)
-			}
-			ip := net.ParseIP(e.Address)
-			if (e.Family != "ipv4" && e.Family != "ipv6") || (e.Protocol != "doh" && (ip == nil || (ip.To4() != nil) != (e.Family == "ipv4"))) || (e.Protocol == "doh" && e.Address != "") {
-				return fmt.Errorf("invalid address/family for %s", e.ID)
-			}
-			if e.Protocol == "dot" || e.Protocol == "doq" || e.Protocol == "doh" {
-				if !validName(e.TLSServerName) {
-					return fmt.Errorf("invalid TLS name for %s", e.ID)
-				}
-			}
-			if e.Protocol == "doh" {
-				u, err := url.Parse(e.URL)
-				if err != nil || u.Scheme != "https" || u.Hostname() != e.TLSServerName || u.Path == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
-					return fmt.Errorf("invalid DoH URL for %s", e.ID)
-				}
-				urlPort := 443
-				if u.Port() != "" {
-					urlPort, err = strconv.Atoi(u.Port())
-					if err != nil {
-						return fmt.Errorf("invalid DoH URL port for %s", e.ID)
-					}
-				}
-				if urlPort != e.Port {
-					return fmt.Errorf("DoH URL port %d does not match port %d for %s", urlPort, e.Port, e.ID)
-				}
-			}
-		}
+	}
+	if urlPort != e.Port {
+		return fmt.Errorf("DoH URL port %d does not match port %d for %s", urlPort, e.Port, e.ID)
 	}
 	return nil
 }
