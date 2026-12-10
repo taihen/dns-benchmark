@@ -210,7 +210,7 @@ established by local fixture tests.
 
 ## Building
 
-Requires Go 1.26 or later (the exact minimum is recorded in `go.mod`).
+Requires Go 1.27 or later (the exact minimum is recorded in `go.mod`).
 
 ### Quick Start
 
