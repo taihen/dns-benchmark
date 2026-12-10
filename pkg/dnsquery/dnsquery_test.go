@@ -17,7 +17,8 @@ import (
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/taihen/dns-benchmark/pkg/analysis" // Added analysis import
+
+	"github.com/taihen/dns-benchmark/pkg/analysis"
 	"github.com/taihen/dns-benchmark/pkg/config"
 )
 
@@ -60,20 +61,6 @@ func TestCalculateLatencyQueryCounts(t *testing.T) {
 	}
 }
 
-// --- Mocking DNS Client ---
-
-// mockDNSClient implements the minimal interface needed for testing performQueryWithClient
-type mockDNSClient struct {
-	ExchangeFunc func(m *dns.Msg, address string) (r *dns.Msg, rtt time.Duration, err error)
-}
-
-func (m *mockDNSClient) Exchange(msg *dns.Msg, address string) (*dns.Msg, time.Duration, error) {
-	if m.ExchangeFunc != nil {
-		return m.ExchangeFunc(msg, address)
-	}
-	return nil, 0, errors.New("ExchangeFunc not implemented")
-}
-
 // Helper to create a simple success response
 func createTestResponse(req *dns.Msg, rcode int, answers ...dns.RR) *dns.Msg {
 	resp := new(dns.Msg)
@@ -102,125 +89,24 @@ func TestPerformQueryWithClient_Success(t *testing.T) {
 	serverAddr := "1.2.3.4:53"
 	domain := "example.com."
 	qType := dns.TypeA
-	// timeout := 1 * time.Second // Removed unused variable
-	expectedLatency := 50 * time.Millisecond
 
-	mock := &mockDNSClient{
-		ExchangeFunc: func(m *dns.Msg, address string) (*dns.Msg, time.Duration, error) {
-			assert.Equal(t, serverAddr, address)
-			assert.Equal(t, domain, m.Question[0].Name)
-			assert.Equal(t, qType, m.Question[0].Qtype)
-			assert.NotNil(t, m.IsEdns0()) // Check EDNS0 is set
+	client := stubExchanger(func(_ context.Context, m *dns.Msg, address string) (*dns.Msg, time.Duration, error) {
+		assert.Equal(t, serverAddr, address)
+		assert.Equal(t, domain, m.Question[0].Name)
+		assert.Equal(t, qType, m.Question[0].Qtype)
+		assert.NotNil(t, m.IsEdns0()) // Check EDNS0 is set
 
-			resp := createTestResponse(m, dns.RcodeSuccess, createARecord(domain, "93.184.216.34"))
-			return resp, expectedLatency, nil
-		},
-	}
+		resp := createTestResponse(m, dns.RcodeSuccess, createARecord(domain, "93.184.216.34"))
+		return resp, 50 * time.Millisecond, nil
+	})
 
-	// Need to pass a real dns.Client struct, but we won't use its methods directly
-	// because performQueryWithClient uses the interface implicitly via Exchange.
-	// However, the function signature requires *dns.Client. This is awkward.
-	// Refactoring performQueryWithClient to accept an interface would be better.
-	// For now, we pass a dummy client and rely on the mock being used by the test setup.
-	// This test structure assumes performQueryWithClient somehow uses the mock.
-	// Let's restructure the test to call the mock directly, simulating the call.
+	result := performQueryWithClient(context.Background(), client, serverAddr, domain, qType, time.Second)
 
-	// --- Revised Test Structure ---
-	// Directly test the logic that would call Exchange
-
-	req := new(dns.Msg)
-	req.SetQuestion(dns.Fqdn(domain), qType)
-	req.SetEdns0(4096, true)
-
-	startTime := time.Now()
-	resp, latency, err := mock.Exchange(req, serverAddr)
-	simulatedLatency := time.Since(startTime) // Not the actual RTT, just for the structure
-
-	require.NoError(t, err)
-	require.NotNil(t, resp)
-	assert.Equal(t, dns.RcodeSuccess, resp.Rcode)
-	assert.NotEmpty(t, resp.Answer)
-	assert.Equal(t, expectedLatency, latency) // Check the RTT returned by the mock
-	assert.True(t, simulatedLatency >= 0)     // Basic check on measured time
-
-	// Now, let's test the actual performQueryWithClient function,
-	// assuming we can inject the mock. This usually requires interfaces.
-	// If we can't inject, we test the protocol-specific functions below which call it.
-}
-
-func TestPerformQueryWithClient_Timeout(t *testing.T) {
-	serverAddr := "1.2.3.4:53"
-	domain := "timeout.com."
-	qType := dns.TypeA
-	timeout := 50 * time.Millisecond // Short timeout
-
-	mock := &mockDNSClient{
-		ExchangeFunc: func(m *dns.Msg, address string) (*dns.Msg, time.Duration, error) {
-			time.Sleep(timeout + 10*time.Millisecond) // Simulate delay exceeding timeout
-			// Return a timeout error (net.Error type)
-			return nil, 0, &net.OpError{Op: "read", Net: "udp", Addr: nil, Err: errors.New("i/o timeout")}
-		},
-	}
-
-	// Simulate the call as above
-	req := new(dns.Msg)
-	req.SetQuestion(dns.Fqdn(domain), qType)
-	req.SetEdns0(4096, true)
-
-	_, _, err := mock.Exchange(req, serverAddr)
-
-	require.Error(t, err)
-	// Removed unused netErr, ok variables and associated block
-	// netErr, ok := err.(net.Error)
-	// This mock error isn't strictly a timeout error, let's adjust
-	// The actual function checks `netErr.Timeout()`, so the mock needs to return an error where Timeout() is true.
-	// Or, we test the wrapper function's handling.
-
-	// Let's test performUDPQuery which calls performQueryWithClient
-	// We need a way to make dns.Client use our mock. This is hard without interfaces.
-
-	// --- Alternative: Test wrapper function's error handling ---
-	// Assume performQueryWithClient returns a timeout error correctly.
-	result := QueryResult{Error: fmt.Errorf("query timed out after %v", timeout)} // Simulate timeout error return
-	assert.Error(t, result.Error)
-	assert.Contains(t, result.Error.Error(), "query timed out")
-}
-
-func TestPerformQueryWithClient_NilResponse(t *testing.T) {
-	serverAddr := "1.2.3.4:53"
-	domain := "nilresp.com."
-	qType := dns.TypeA
-	// timeout := 1 * time.Second // Removed unused variable
-
-	mock := &mockDNSClient{
-		ExchangeFunc: func(m *dns.Msg, address string) (*dns.Msg, time.Duration, error) {
-			return nil, 50 * time.Millisecond, nil // Success, but nil response
-		},
-	}
-
-	// Simulate call
-	req := new(dns.Msg)
-	req.SetQuestion(dns.Fqdn(domain), qType)
-	req.SetEdns0(4096, true)
-	resp, latency, err := mock.Exchange(req, serverAddr)
-
-	// Check mock return values directly
-	assert.NoError(t, err)
-	assert.Nil(t, resp)
-	assert.Equal(t, 50*time.Millisecond, latency)
-
-	// Simulate the result processing in performQueryWithClient
-	var result QueryResult
-	if err != nil {
-		// Timeout handling (tested separately)
-	} else if resp == nil {
-		result = QueryResult{Error: fmt.Errorf("query succeeded but response was nil")}
-	} else {
-		result = QueryResult{Latency: latency, Response: resp, Error: nil}
-	}
-
-	assert.Error(t, result.Error)
-	assert.Contains(t, result.Error.Error(), "response was nil")
+	require.NoError(t, result.Error)
+	require.NotNil(t, result.Response)
+	assert.Equal(t, dns.RcodeSuccess, result.Response.Rcode)
+	assert.NotEmpty(t, result.Response.Answer)
+	assert.GreaterOrEqual(t, result.Latency, time.Duration(0))
 }
 
 // --- Testing Protocol Specific Functions ---
@@ -736,7 +622,7 @@ func TestBenchmarker_runChecksConcurrently(t *testing.T) {
 	for _, server := range cfg.Servers {
 		benchmarker.Results.Results[server.String()] = &analysis.ServerResult{ServerAddress: server.String()}
 	}
-	benchmarker.runChecksConcurrently(context.Background(), cfg.Servers) // Run the method under test
+	benchmarker.runCheckJobs(context.Background(), cfg.Servers, benchmarker.prepareCheckJobs(cfg.Servers)) // Run the method under test
 
 	// --- Assertions ---
 	results := benchmarker.Results.Results
