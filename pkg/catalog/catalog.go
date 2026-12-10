@@ -274,19 +274,18 @@ func (c *Catalog) Select(preset, profiles string) ([]ResolverProfile, error) {
 	}
 	var result []ResolverProfile
 	for _, p := range c.Profiles {
-		_, explicit := requested[p.ID]
 		if p.Status != "active" {
 			continue
 		}
-		match := preset == "extended" || preset == "legacy" && p.Legacy || slices.Contains(p.Roles, preset)
 		if len(requested) > 0 {
-			match = explicit
-		}
-		if match {
-			result = append(result, p)
-			if explicit {
+			if _, ok := requested[p.ID]; ok {
+				result = append(result, p)
 				requested[p.ID] = true
 			}
+			continue
+		}
+		if preset == "extended" || (preset == "legacy" && p.Legacy) || slices.Contains(p.Roles, preset) {
+			result = append(result, p)
 		}
 	}
 	for id, found := range requested {
