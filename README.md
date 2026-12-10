@@ -19,8 +19,6 @@ It ships with an embedded catalogue of 30 profiles from 10 public DNS providers,
 
 **Get started:** [install with Homebrew](#installation), grab a [pre-built binary](https://github.com/taihen/dns-benchmark/releases), or jump straight to [usage examples](#usage). For background on the project, see the introductory [post on taihen.org](https://taihen.org/posts/dns_benchmarking/).
 
-## Demo
-
 ![dns-benchmark running an interactive benchmark across DoH, DoT, and UDP endpoints and printing ranked recommendations](.github/images/demo.gif)
 
 ## Features
@@ -32,8 +30,6 @@ It ships with an embedded catalogue of 30 profiles from 10 public DNS providers,
 - **Security and policy checks:** optional probes for DNSSEC validation (`-dnssec`), NXDOMAIN hijacking (`-nxdomain`), DNS rebinding protection (`-rebinding`), response accuracy (`-accuracy-file`), and documented provider filtering (`-filtering`).
 - **Console, CSV, and JSON output:** grouped console tables with transport and policy-group recommendations, plus clean CSV (`-format csv`) and JSON (`-format json`) output with safe atomic file writes (`-o`).
 - **Interactive and polite:** live progress indicator on terminals, interleaved probes for clean `Ctrl+C` partial reports (exit code `130`), and configurable concurrency (`-c`) and global rate limiting (`-rate`).
-
-## Screenshots
 
 ![Console table showing DoH, DoT, and UDP endpoints ranked by composite score with recommendations by transport and IP family](.github/images/overview.png)
 
