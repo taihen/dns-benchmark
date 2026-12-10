@@ -8,7 +8,7 @@
     <a href="https://github.com/taihen/dns-benchmark/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/taihen/dns-benchmark?label=release"></a>
     <a href="https://github.com/taihen/dns-benchmark/actions/workflows/test.yml"><img alt="Test" src="https://github.com/taihen/dns-benchmark/actions/workflows/test.yml/badge.svg"></a>
     <a href="https://github.com/taihen/dns-benchmark/actions/workflows/release.yml"><img alt="Release" src="https://github.com/taihen/dns-benchmark/actions/workflows/release.yml/badge.svg"></a>
-    <img alt="Go 1.26+" src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white">
+    <img alt="Go 1.27+" src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white">
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
   </p>
 </div>
@@ -61,7 +61,7 @@ Download ready-to-run binaries for Linux, macOS, and Windows (`amd64` and `arm64
 
 ### Build from source
 
-Requires Go 1.26 or later.
+Requires Go 1.27 or later.
 
 ```bash
 make build
