@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" width="80" height="80" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="80" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="arc" x1="16" y1="54" x2="64" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="60%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="76" height="76" rx="18" fill="url(#bg)" stroke="#334155" stroke-width="2"/>
+  <!-- Outer subtle radar ring -->
+  <path d="M 19 52 A 23 23 0 1 1 61 52" stroke="#334155" stroke-width="5" stroke-linecap="round"/>
+  <!-- Active speed arc -->
+  <path d="M 19 52 A 23 23 0 1 1 59.5 31" stroke="url(#arc)" stroke-width="5" stroke-linecap="round"/>
+  <!-- Scale ticks -->
+  <circle cx="24" cy="30" r="2" fill="#64748B"/>
+  <circle cx="40" cy="23" r="2" fill="#64748B"/>
+  <circle cx="56" cy="30" r="2" fill="#34D399"/>
+  <!-- Gauge needle pointing to fast green zone -->
+  <line x1="40" y1="45" x2="54" y2="31" stroke="#F8FAFC" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="40" cy="45" r="4.5" fill="#38BDF8"/>
+  <circle cx="40" cy="45" r="2" fill="#0F172A"/>
+  <!-- Three latency bars underneath -->
+  <rect x="24" y="57" width="12" height="3.5" rx="1.75" fill="#34D399"/>
+  <rect x="24" y="63" width="22" height="3.5" rx="1.75" fill="#38BDF8" opacity="0.85"/>
+  <rect x="49" y="57" width="7" height="9.5" rx="2" fill="#334155"/>
+  <circle cx="52.5" cy="61.75" r="1.75" fill="#34D399"/>
+</svg>
