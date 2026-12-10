@@ -13,30 +13,6 @@ import (
 	"github.com/taihen/dns-benchmark/pkg/catalog"
 )
 
-func validatePort(port string) error {
-	for _, ch := range port {
-		if ch < '0' || ch > '9' {
-			return fmt.Errorf("invalid port %q", port)
-		}
-	}
-	n, err := strconv.Atoi(port)
-	if err != nil || n < 1 || n > 65535 {
-		return fmt.Errorf("invalid port %q (expected 1–65535)", port)
-	}
-	return nil
-}
-
-func addressFamily(host string) string {
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return "auto"
-	}
-	if ip.To4() != nil {
-		return "ipv4"
-	}
-	return "ipv6"
-}
-
 type serverSelection struct {
 	preset     string
 	ipFamily   string
@@ -235,12 +211,6 @@ func (cfg *Config) appendSystemDNSServers(servers []ServerInfo, sel serverSelect
 
 // systemDNSServers is a variable so tests can substitute resolv.conf contents.
 var systemDNSServers = getSystemDNSServers
-
-// endpointKey identifies an endpoint by what is actually contacted, so the same
-// resolver reached through different selection paths compares equal.
-func endpointKey(s ServerInfo) string {
-	return string(s.Protocol) + "|" + s.Address
-}
 
 // legacyEndpointStrings renders the legacy preset in the historical string
 // format. The catalogue is embedded at build time, so an error here means a

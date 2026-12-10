@@ -1,284 +1,215 @@
-# DNS Benchmark Tool
+<div align="center">
+  <img src=".github/images/icon.svg" alt="dns-benchmark icon" width="80" height="80">
+  <h1 align="center">dns-benchmark</h1>
+  <p align="center">
+    Benchmark public and custom DNS resolvers from your terminal across UDP, TCP, DoT, DoH, and DoQ.
+  </p>
+  <p align="center">
+    <a href="https://github.com/taihen/dns-benchmark/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/taihen/dns-benchmark?label=release"></a>
+    <a href="https://github.com/taihen/dns-benchmark/actions/workflows/test.yml"><img alt="Test" src="https://github.com/taihen/dns-benchmark/actions/workflows/test.yml/badge.svg"></a>
+    <a href="https://github.com/taihen/dns-benchmark/actions/workflows/release.yml"><img alt="Release" src="https://github.com/taihen/dns-benchmark/actions/workflows/release.yml/badge.svg"></a>
+    <img alt="Go 1.26+" src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white">
+    <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  </p>
+</div>
 
-[![Test](https://github.com/taihen/dns-benchmark/actions/workflows/test.yml/badge.svg)](https://github.com/taihen/dns-benchmark/actions/workflows/test.yml)
-[![Release](https://github.com/taihen/dns-benchmark/actions/workflows/release.yml/badge.svg)](https://github.com/taihen/dns-benchmark/actions/workflows/release.yml)
-[![Go Report Card](https://goreportcard.com/badge/github.com/taihen/dns-benchmark)](https://goreportcard.com/report/github.com/taihen/dns-benchmark)
+`dns-benchmark` helps you find the fastest and most reliable recursive DNS resolver for your current network. It tests cached and uncached latency, checks reliability and security features such as DNSSEC validation and NXDOMAIN hijacking, and ranks resolvers fairly within each transport and IP family.
 
-## Installation
+It ships with an embedded catalogue of 30 profiles from 10 public DNS providers, includes your system resolvers by default, and also accepts custom server lists. Built-in rate limiting and controlled concurrency keep every run polite to public DNS infrastructure.
 
-### Homebrew
+**Get started:** [install with Homebrew](#installation), grab a [pre-built binary](https://github.com/taihen/dns-benchmark/releases), or jump straight to [usage examples](#usage). For background on the project, see the introductory [post on taihen.org](https://taihen.org/posts/dns_benchmarking/).
 
-```bash
-# Add Homebrew tap
-brew tap taihen/tap
-
-# Install dns-benchmark
-brew install taihen/tap/dns-benchmark
-
-# Update to latest version
-brew update
-brew upgrade taihen/tap/dns-benchmark
-```
-
-### Manual Installation
-
-Download the latest release from the [releases page](https://github.com/taihen/dns-benchmark/releases) or build from source (see [Building](#building) section below).
-
----
-
-This command-line tool benchmarks the performance and features of DNS resolvers. It helps users identify the fastest and most reliable recursive DNS server for their current network conditions by measuring various metrics across different protocols (UDP, TCP, DoT, DoH, DoQ).
-
-Visit [taihen.org](https://taihen.org) for introductory [announcement](https://taihen.org/posts/dns_benchmarking/).
-
-> [!WARNING]
-> **Ethical Querying:** This tool implements safe querying practices (rate limiting, controlled concurrency) to avoid abusing public DNS services. Please use it responsively.
+![dns-benchmark running an interactive benchmark across DoH, DoT, and UDP endpoints and printing ranked recommendations](.github/images/demo.gif)
 
 ## Features
 
-- **Protocols Supported:**
-  - UDP (default for bare custom addresses)
-  - TCP (`tcp://` prefix)
-  - DNS over TLS (DoT) (`tls://` prefix)
-  - DNS over HTTPS (DoH) (`https://` prefix)
-  - DNS over QUIC (DoQ) (`quic://` prefix)
-- **Metrics Measured:**
-  - **Cached Latency:** Average and Standard Deviation for resolving likely cached domains.
-  - **Uncached Latency:** Average and Standard Deviation for resolving random names that are unique per endpoint and per run, so they are likely uncached.
-  - **Reliability:** Percentage of latency probes that returned a complete, structurally valid DNS response. A truncated (TC) reply is incomplete, so it counts as a failed probe and lowers reliability and score; this mostly affects UDP with `-type` values that return large answers. Unexpected DNS rcodes are reported separately as DNS failures.
-  - **.com Latency:** Latency for resolving a random `.com` NXDOMAIN lookup (`-dotcom` flag). A server whose probe fails (any answer other than NXDOMAIN) or is inconclusive (timeout, transport error, truncation) is reported with a warning, gets no score (it ranks last) and is never recommended, since the missing sample would otherwise drop out of its score and flatter it. The console column shows `Fail` or `Inconclusive` for such a server. A probe that was never sent because the run was interrupted is left out of the score instead, but the server is still not recommended.
-  - **Composite Score:** Weighted blend of uncached (0.50), cached (0.25), and .com (0.25) latency, renormalized when the .com check is disabled, then divided by effective reliability (probe success rate minus wrong-rcode DNS-failure rate). Lower is better; it ranks catalogue results across providers within each transport and IP-family group, alongside each result's filtering policy. An unrankable server (no usable samples, or a `.com` probe that was sent and failed or was inconclusive with `-dotcom`) shows `N/A` in the console table, an empty cell in CSV, and `null` in JSON.
-- **Resolver Checks:**
-  - **DNSSEC Validation:** Checks if the resolver rejects a deliberately broken signed domain, using a correctly signed control domain (`-dnssec` flag, default: false).
-  - **NXDOMAIN Hijacking:** Detects if the resolver redirects non-existent domains (`-nxdomain` flag, default: false).
-  - **DNS Rebinding Protection:** Checks if the resolver strips private A and AAAA answers (`-rebinding` flag, default: false; requires `-rebinding-domain`). Confirming protection needs at least one tested resolver that passes the private answer through.
-  - **Response Accuracy:** Verifies if the resolver returns the expected IP for a known domain (requires `-accuracy-file` flag). A missing or unreadable file, or one with no valid entry, is an error.
-- **Configuration:**
-  - Use the built-in resolver catalogue. The default `legacy` preset covers Cloudflare, Google, Quad9, OpenDNS, AdGuard and DNS4EU; other presets and `-profile` add Control D, CleanBrowsing, DNS.SB and DNS.WATCH.
-  - Provide a custom list of servers via file (`-f <filename>`), including protocol prefixes.
-  - Include system-configured DNS servers (UDP only) (`-system` flag, default: true unless `-f` is used). A `-transports` list without `udp` leaves them out.
-  - Adjust number of queries (`-n`, default: 50), timeout (`-t`, must be positive), concurrency (`-c`), and rate limit (`-rate`).
-- **Output:**
-  - Formatted console table grouped by transport and IP family, with composite scores sorted within each group. Custom and system endpoints keep score-only ordering.
-  - Console recommendations: the fastest endpoint per transport and IP family (naming its filtering policy), plus the fastest like-for-like endpoint for each policy, role, ECS, transport and family group with at least two members. Accuracy (with `-accuracy-file`) and a successful `.com` probe (with `-dotcom`) are required for a recommendation. Failed and inconclusive checks are warned about for every server, including the recommended one; the console shows `Inconclusive` for an enabled check without conclusive evidence (the `.com Latency` column shows `Fail` or `Inconclusive` instead of a latency). The summary and warnings are written with the table, including with `-o`.
-  - Row order (console, CSV and JSON): custom and system endpoints come first, sorted by score, followed by catalogue endpoints grouped by transport and IP family (for example `DoH / ipv4`, then `DoT / ipv4`, then `UDP / ipv4`) and sorted by score within each group. The first row (`.results[0]` in JSON) is not necessarily the fastest endpoint overall; use the recommendations or sort by score.
-  - CSV output (`-format csv`).
-  - JSON output (`-format json`).
-  - Option to write output to a file (`-o <filename>`). The path is opened before the benchmark starts, so an unwritable path fails immediately; results are written to a temporary file in the same directory and renamed over the target once complete, so a run that fails or is killed leaves an existing file unchanged (Ctrl+C still writes the partial results).
-- **Interactive Runs:**
-  - Live progress line on stderr when attached to a terminal.
-  - Ctrl+C stops the benchmark early and reports the results collected so far (exit code 130). Skipped probes are excluded from reliability and score (including an unsent `.com` probe), skipped latency probes are shown as `skippedQueries` in JSON, and servers that were never probed read `N/A` instead of 0% reliability.
-  - Latency probes are interleaved across servers, so an interrupted run still has samples for every server.
+- **Five DNS transports:** UDP (default for bare addresses), TCP (`tcp://`), DNS over TLS (`tls://`), DNS over HTTPS (`https://`), and DNS over QUIC (`quic://`).
+- **Built-in resolver catalogue:** 30 profiles across Cloudflare, Google, Quad9, OpenDNS, AdGuard, DNS4EU, Control D, CleanBrowsing, DNS.SB, and DNS.WATCH, grouped by role (`general`, `security`, `family`, `ads`, `social`) and filtering policy.
+- **Composite scoring:** measures cached and uncached latency (average and standard deviation), optional `.com` lookup latency, and probe reliability, combining them into a single score (lower is better).
+- **Fair comparisons:** every endpoint gets one unscored warm-up query and the same per-run query corpus, with unique uncached names per endpoint so shared provider caches cannot warm each other.
+- **Security and policy checks:** optional probes for DNSSEC validation (`-dnssec`), NXDOMAIN hijacking (`-nxdomain`), DNS rebinding protection (`-rebinding`), response accuracy (`-accuracy-file`), and documented provider filtering (`-filtering`).
+- **Console, CSV, and JSON output:** grouped console tables with transport and policy-group recommendations, plus clean CSV (`-format csv`) and JSON (`-format json`) output with safe atomic file writes (`-o`).
+- **Interactive and polite:** live progress indicator on terminals, interleaved probes for clean `Ctrl+C` partial reports (exit code `130`), and configurable concurrency (`-c`) and global rate limiting (`-rate`).
 
+![Console table showing DoH, DoT, and UDP endpoints ranked by composite score with recommendations by transport and IP family](.github/images/overview.png)
 
-## Resolver catalogue and selection
+<table>
+  <tr>
+    <td width="50%"><img src=".github/images/policy-groups.png" alt="Recommendations grouped by transport, IP family, and matching filtering policy"><br>Recommendations grouped by transport, IP family, and matching policy</td>
+    <td width="50%"><img src=".github/images/json-jq.png" alt="JSON output piped into jq to select the top three resolvers"><br>Machine-readable JSON output piped into <code>jq</code> for scripting</td>
+  </tr>
+</table>
 
-The embedded [catalogue](pkg/catalog/resolvers.json) contains 30 profiles from
-Cloudflare, Google, Quad9, OpenDNS, AdGuard, DNS4EU, Control D, CleanBrowsing,
-DNS.SB, and DNS.WATCH. Profiles carry roles, filtering policy, ECS and DNSSEC
-claims, source URLs, review dates, and lifecycle status. Claims describe provider
-policy; they are not benchmark observations. Unknown claims remain `unknown`.
-The catalogue contains one primary address per family, rather than every backup
-address. DNS.WATCH has no encrypted endpoints; the additional OpenDNS profiles
-currently include DoH and Do53 while their DoT documentation awaits verification.
+## Installation
 
-The default `-preset legacy` retains six providers and 18 IPv4 UDP/DoT/DoH
-endpoints, plus system DNS unless disabled. The `general`, `security` and
-`family` presets select profiles with that role; `extended` selects every active
-profile, including the `ads` and `social` profiles that no role preset covers. General profiles can still have
-legal blocking requirements (DNS4EU uses `legal-only`), so their scores stay in a
-separate policy group. Quad9 ECS variants retain their own ECS dimension.
+### Homebrew (macOS and Linux)
 
 ```bash
-# General-purpose IPv4 DoH profiles
-./dns-benchmark -preset general -transports doh -ip-family ipv4 -system=false
-
-# One family profile over IPv6, with documented policy probes
-./dns-benchmark -profile cloudflare-family -transports udp,dot,doh -ip-family ipv6 -filtering -system=false
-
-# Explicitly opt into the full catalogue, including documented DoQ endpoints
-./dns-benchmark -preset extended -system=false
+brew tap taihen/tap
+brew install taihen/tap/dns-benchmark
 ```
 
-`-profile` accepts comma-separated stable profile IDs and overrides the preset.
-`-transports` accepts `udp,tcp,dot,doh,doq`. It defaults to `udp,dot,doh` for the
-`legacy`, `general`, `security` and `family` presets, and to all five transports
-for `extended` and `-profile` selections. DoQ is distinct from HTTP/3; HTTP/3 and
-DNSCrypt are not implemented. `-ip-family auto` selects both families for explicit
-catalogue selections; the legacy default selects IPv4, so its DoH and DoT
-endpoints are dialled over IPv4 only (use `-ip-family ipv6` on IPv6-only
-networks). DoH connects directly to its URL hostname using the selected family
-and ignores `HTTP_PROXY`/`HTTPS_PROXY`, so it does not work on networks that
-only allow outbound HTTPS through a proxy; DoT and DoQ
-connect to catalogue IPs while authenticating documented TLS hostnames.
-
-Existing `-f` files still accept IPs, hostnames, IPv6 literals, ports, and the
-`udp://`, `tcp://`, `tls://`, `https://`, and `quic://` prefixes. File entries carry
-`custom` provider/profile metadata. As before, an unrecognised scheme (for example
-`dns://1.2.3.4`) is treated as UDP and a non-numeric port (including a negative
-one such as `:-1`) falls back to the protocol default, each with a warning.
-Entries that could never have been benchmarked as written are now rejected
-instead of being repaired with a warning: `http://` entries, ports outside 1–65535
-(such as `:0`), brackets around anything other than an IPv6 literal (`[1.2.3.4]`, `[1.2.3.4]:53`), extra-colon forms such as
-`host:1:2`, and DoH URLs with user info (`https://user@host/...`), a `#fragment`,
-or an out-of-range port. `-f` disables
-system DNS and cannot be combined with explicit catalogue profiles or presets.
-`-transports` and `-ip-family` also filter `-f` entries: IP literals of the other
-family are skipped (with a warning naming the count), and hostnames are dialled
-over the selected family. A DoQ hostname is resolved once and the first address
-is reused for the rest of the run.
-System resolvers that are already selected catalogue endpoints (for example
-`1.1.1.1`) are benchmarked once, as the catalogue entry.
-
-All endpoints receive the same latency workload: one randomly generated corpus of
-name templates per run (identified by `queryCorpusId`). Each uncached template is
-made unique per endpoint, so endpoints that share a provider cache (other
-transports or address families) cannot warm each other's "uncached" names. Random
-names are still only *likely* uncached.
-Before measuring, each endpoint receives one warm-up query for the cached domain.
-It is not scored, it goes through the rate limiter, and the total is reported as
-`warmupQueryCount`. Without it, the first cached sample would carry the DoH/DoQ
-handshake and possibly the cache miss that fills the resolver cache. Later DoQ
-queries, including concurrent ones, share the warmed QUIC session on separate
-streams for the whole run (a session is only dropped after 15 s without use); DoH reuses the client's keep-alive connections (HTTP/2 multiplexes
-concurrent requests), though with HTTP/1.1 a concurrent request may still open a
-new connection. DoT and TCP open a connection per query, so their samples
-always include connection setup. All probes use
-the configured global rate limiter. Truncated replies count as failed
-probes in their own counter, are not used as latency samples or check evidence, and
-no uncounted TCP fallback is sent.
-
-DNSSEC queries the bogus domain `dnssec-failed.org` and a correctly signed
-control domain, `ietf.org`. NOERROR for the bogus domain means no validation.
-SERVFAIL counts as validation when it carries a DNSSEC-related Extended DNS Error,
-or when the same resolver answers the control domain with NOERROR and records;
-otherwise it is inconclusive, since a resolver that fails every query also returns
-SERVFAIL. NXDOMAIN checks use two reserved-domain names and recognize CNAME
-redirects. Rebinding requires `-rebinding-domain` pointing to a controlled domain
-with private A and/or AAAA records; `-rebinding` without it is rejected. Both A and
-AAAA are queried: a private, loopback or link-local address on either fails the
-check. NOERROR without address records counts as protection only for a record type
-that at least one other tested server passed through, which proves the domain
-really serves that private record; a lapsed domain answers NOERROR without records
-too. If no tested server passes the answer through, every server is inconclusive
-and the summary says so; include a resolver without rebinding protection to
-confirm the domain. Public-only answers, NXDOMAIN and REFUSED are inconclusive,
-since a misconfigured or mistyped domain or a refusing resolver produces them too.
-Accuracy files accept `domain IP[,IP...]` (first valid line), including IPv6. A is
-queried when any expected address is IPv4 and AAAA when any is IPv6; a match on
-either record type counts as accurate. `-filtering` currently uses
-Cloudflare's documented malware/adult test domains for its matching profiles;
-profiles without documented probes report `not_applicable`. Policy probes never
-contribute latency samples.
-
-**Breaking change:** JSON schema version **2** changes the top-level array to an
-envelope. Consumers that read the old array should read `.results` instead. The
-rows are grouped by transport and IP family (see Row order above), so
-`.results[0]` is no longer the fastest endpoint; select by score instead, for
-example `jq '.results | map(select(.score != null)) | min_by(.score)'`
-(unrankable endpoints have `"score": null`):
-
-```json
-{"schemaVersion":"2","metadata":{"startedAt":"...","queryCorpusId":"sha256:...","requestedQueryCount":50,"skippedCount":0,"warmupQueryCount":20,"interrupted":false},"results":[...]}
-```
-
-`warmupQueryCount` is one per benchmarked endpoint: 18 for the legacy catalogue
-endpoints plus each system resolver that is not already a catalogue endpoint.
-
-Each result includes provider, profile, roles, endpoint ID, family, transport,
-TLS name, catalogue version, source URLs, comparison group (empty for custom and
-system endpoints), explicit probe states
-(`pass`, `fail`, `inconclusive`, `not_applicable`), and separate truncation,
-transport, timeout, malformed-response, RCODE, and EDE policy counters. Existing
-boolean check fields remain compatibility aliases. `serverAddress` (and the first
-CSV column) keeps the protocol-prefixed form accepted by `-f`, for example
-`1.1.1.1:53`, `tls://one.one.one.one:853` or a DoH URL; use `endpointId` to tell
-apart catalogue endpoints that share an address string across IP families. CSV appends identity, policy,
-probe state (including `DotcomState`), and skipped-query columns after the existing metric and check columns.
-Machine-readable stdout contains only JSON or CSV; progress goes to stderr.
-
-Catalogue structure is validated on every load. Review freshness is a maintenance
-check: a scheduled CI workflow fails once an active entry is older than 366 days
-or dated more than a day in the future (run it locally with
-`DNSBENCH_CHECK_CATALOG_FRESHNESS=1 go test -run TestCatalogFreshness ./pkg/catalog`).
-It is not part of the per-PR test run, so an ageing catalogue does not block
-unrelated changes. The binary only prints a warning to stderr and keeps running. Deprecated entries are
-excluded from selection. Tests use local
-UDP, TCP, TLS, HTTPS, and QUIC fixtures; they do not query public resolvers. CI
-uses the toolchain in `go.mod` and checks formatting, vet, race tests, and module
-tidiness without updating module files. Public endpoint reachability is not
-established by local fixture tests.
-
-## Building
-
-Requires Go 1.26 or later (the exact minimum is recorded in `go.mod`).
-
-### Quick Start
+To update later:
 
 ```bash
-# Using Makefile (recommended)
+brew update && brew upgrade taihen/tap/dns-benchmark
+```
+
+### Pre-built binaries
+
+Download ready-to-run binaries for Linux, macOS, and Windows (`amd64` and `arm64`) from the [releases page](https://github.com/taihen/dns-benchmark/releases).
+
+### Build from source
+
+Requires Go 1.26 or later.
+
+```bash
 make build
-
-# Or directly with Go
+# or directly:
 go build -o dns-benchmark ./cmd/main.go
 ```
-
-### Development Workflow
-
-```bash
-# See all available commands
-make help
-
-# Build and run
-make run
-
-# Run tests
-make test
-
-# Format, lint, and test
-make check
-
-# Build for all platforms
-make build-all
-```
-
-This will create an executable named `dns-benchmark` in the current directory.
 
 ## Usage
 
 ```bash
-# Print version information
-./dns-benchmark --version
+# Default run (18 IPv4 UDP/DoT/DoH endpoints from 6 providers, plus system DNS)
+dns-benchmark
 
-# Print usage help
-./dns-benchmark -h
+# Compare general-purpose DoH and DoQ resolvers over IPv4
+dns-benchmark -preset general -transports doh,doq -ip-family ipv4 -system=false
 
-# Run with defaults (18 UDP/DoT/DoH endpoints, plus system DNS)
-./dns-benchmark
+# Test one family-filtering profile over IPv6 with policy probes
+dns-benchmark -profile cloudflare-family -transports udp,dot,doh -ip-family ipv6 -filtering -system=false
 
-# Run with custom server list file, 5 queries, 1s timeout
-./dns-benchmark -f my_servers.txt -n 5 -t 1s
+# Enable DNSSEC, NXDOMAIN hijacking, .com, and rebinding checks
+# (replace private.example.net with a domain you control that resolves to a private IP)
+dns-benchmark -dnssec -nxdomain -dotcom -rebinding -rebinding-domain private.example.net
 
-# Run with defaults, but enable .com check and output to JSON file
-./dns-benchmark -dotcom -format json -o results.json
+# Benchmark a custom server file with 10 queries and a 2s timeout
+dns-benchmark -f my_servers.txt -n 10 -t 2s
 
-# Run with defaults, enable DNSSEC, NXDomain Hijack and Rebinding checks
-# (private.example.net stands for a domain you control that resolves to a private IP)
-./dns-benchmark -dnssec -nxdomain -rebinding -rebinding-domain private.example.net
-
-# Run accuracy check using a file (e.g., accuracy.txt containing "mydomain.com 1.2.3.4")
-./dns-benchmark -accuracy-file accuracy.txt
-
-# Get help
-./dns-benchmark -h
+# Save JSON output to a file (with .com lookup enabled)
+dns-benchmark -dotcom -format json -o results.json
 ```
 
-## Notes
+Run `dns-benchmark -h` for the full flag list or `dns-benchmark -version` to check your installed version.
 
-- DoH requests include a `User-Agent` header: `dns-benchmark/1.0 (+https://github.com/taihen/dns-benchmark)`
-- Accuracy check requires a file where each line contains a domain and its expected IPs (comma-separated), separated by whitespace. The tool uses the first valid entry found.
-- Rebinding checks require `-rebinding-domain` with a controlled domain that has private A and/or AAAA records.
-- Results reflect network conditions at the time of the test. Run multiple times for a broader picture.
-- Please use responsibly and avoid excessive querying.
+## Resolver presets
+
+The embedded [catalogue](pkg/catalog/resolvers.json) ships with five presets. Use `-profile` with comma-separated profile IDs (such as `cloudflare-security,quad9-secure`) to pick specific profiles instead.
+
+| Preset | What it selects | Default transports | Default IP family |
+| --- | --- | --- | --- |
+| `legacy` *(default)* | 6 providers (Cloudflare, Google, Quad9, OpenDNS, AdGuard, DNS4EU) + system DNS | `udp,dot,doh` | `ipv4` |
+| `general` | All profiles with the `general` role | `udp,dot,doh` | `ipv4` + `ipv6` |
+| `security` | All profiles with the `security` role | `udp,dot,doh` | `ipv4` + `ipv6` |
+| `family` | All profiles with the `family` role | `udp,dot,doh` | `ipv4` + `ipv6` |
+| `extended` | All 30 profiles in the catalogue (including `ads` and `social`) | `udp,tcp,dot,doh,doq` | `ipv4` + `ipv6` |
+
+## Reference
+
+<details>
+<summary><strong>All CLI flags</strong></summary>
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-preset` | `legacy` | Resolver preset: `legacy`, `general`, `security`, `family`, or `extended`. |
+| `-profile` | *(none)* | Comma-separated catalogue profile IDs (overrides `-preset`). |
+| `-transports` | *(preset default)* | Comma-separated transports: `udp,tcp,dot,doh,doq`. |
+| `-ip-family` | `auto` | IP family: `ipv4`, `ipv6`, or `auto` (`ipv4` for `legacy`; both for other catalogue selections). |
+| `-f` | *(none)* | Path to custom server list file (disables system DNS; cannot combine with `-profile` or non-default `-preset`). |
+| `-system` | `true` | Include system DNS servers from `/etc/resolv.conf` (UDP only; disabled when `-f` is set). |
+| `-n` | `50` | Latency queries per server (minimum 2 for standard deviation). |
+| `-t` | `5s` | Per-query timeout (must be positive). |
+| `-c` | `5` | Max concurrent queries/checks. |
+| `-rate` | `50` | Max queries per second across all servers (`0` for unlimited). |
+| `-type` | `A` | DNS record type for latency queries (for example `A`, `AAAA`, `MX`, `TXT`). |
+| `-domain` | `example.com` | Domain used for repeated-domain (cached) latency queries. |
+| `-dotcom` | `false` | Measure latency for a random `.com` NXDOMAIN lookup. |
+| `-dnssec` | `false` | Check DNSSEC validation. |
+| `-nxdomain` | `false` | Check for NXDOMAIN hijacking. |
+| `-rebinding` | `false` | Check for DNS rebinding protection (requires `-rebinding-domain`). |
+| `-rebinding-domain` | *(none)* | Controlled domain returning private A and/or AAAA records. |
+| `-accuracy-file` | *(none)* | File containing `domain IP[,IP...]` entries (uses the first valid line). |
+| `-filtering` | `false` | Run documented provider filtering probes outside latency scoring. |
+| `-format` | `console` | Output format: `console`, `csv`, or `json`. |
+| `-o` | *(stdout)* | Write output atomically to a file. |
+| `-v` | `false` | Enable verbose diagnostics on stderr. |
+| `-version` | `false` | Print version and exit. |
+
+</details>
+
+<details>
+<summary><strong>Metrics, scoring, and check behaviour</strong></summary>
+
+- **Composite score:** weighted blend of uncached latency (`0.50`), cached latency (`0.25`), and `.com` latency (`0.25`, renormalized when `-dotcom` is off), divided by effective reliability (probe success rate minus wrong-rcode DNS-failure rate). Lower is better. Unrankable endpoints display `N/A` in console output, an empty cell in CSV, and `null` in JSON.
+- **Warm-up and connection reuse:** each endpoint receives one unscored warm-up query before measurement (reported as `warmupQueryCount`). DoQ reuses a single QUIC session on separate streams across the run (dropped after 15 s idle); DoH reuses keep-alive HTTP/2 connections; DoT and TCP open a connection per query. DoH connects directly to its URL hostname using the chosen IP family and ignores `HTTP_PROXY`/`HTTPS_PROXY`. DoQ is distinct from HTTP/3; HTTP/3 and DNSCrypt are not implemented.
+- **Truncation and reliability:** truncated (`TC`) replies count as failed probes without uncounted TCP fallback and are never used as latency samples or check evidence.
+- **DNSSEC (`-dnssec`):** queries `dnssec-failed.org` alongside a signed control domain (`ietf.org`). `NOERROR` on the bogus domain fails; `SERVFAIL` passes when accompanied by a DNSSEC Extended DNS Error or a valid control answer, and is `Inconclusive` otherwise.
+- **NXDOMAIN (`-nxdomain`):** queries two reserved-domain names and catches CNAME redirects.
+- **Rebinding (`-rebinding`):** queries A and AAAA on `-rebinding-domain`. Returning a private, loopback, or link-local IP fails. `NOERROR` without address records counts as protection only when at least one other tested server passes that private record through; otherwise results are marked `Inconclusive`.
+- **Accuracy (`-accuracy-file`):** reads the first valid `domain IP[,IP...]` line (IPv4 and/or IPv6). Passing accuracy is required for a recommendation.
+- **`.com` lookup (`-dotcom`):** sends a random `.com` NXDOMAIN query. Servers that fail or return an inconclusive result are unrankable and excluded from recommendations.
+- **Filtering (`-filtering`):** runs documented provider test domains where available (currently Cloudflare's malware/adult profiles) and reports `not_applicable` elsewhere. Filtering probes never affect latency scores.
+- **Recommendations:** console output prints the fastest server per transport and IP family (noting its filtering policy), plus the fastest like-for-like server for any matching policy, role, ECS, transport, and IP-family group with at least two members.
+
+</details>
+
+<details>
+<summary><strong>Custom server files (<code>-f</code>) and output formats (JSON / CSV)</strong></summary>
+
+- **Server file format (`-f`):** one endpoint per line (`#` comments and blank lines are ignored). Accepts bare IPs, hostnames, IPv6 literals, custom ports, and `udp://`, `tcp://`, `tls://`, `https://`, and `quic://` prefixes. Invalid entries such as `http://`, out-of-range ports (`:0`, `>65535`), malformed brackets, or DoH URLs with user info or `#fragments` are rejected. `-transports` and `-ip-family` filter file entries as well.
+- **Row order:** custom and system endpoints appear first (sorted by score), followed by catalogue endpoints grouped by transport and IP family (for example `DoH / ipv4`, `DoT / ipv4`, `UDP / ipv4`) and sorted by score within each group.
+- **JSON output (`-format json`):** writes a schema version `2` object to stdout (progress goes to stderr):
+
+  ```json
+  {
+    "schemaVersion": "2",
+    "metadata": {
+      "startedAt": "...",
+      "queryCorpusId": "sha256:...",
+      "requestedQueryCount": 50,
+      "skippedCount": 0,
+      "warmupQueryCount": 18,
+      "interrupted": false
+    },
+    "results": [...]
+  }
+  ```
+
+  To pick the fastest rankable endpoint overall with `jq`:
+
+  ```bash
+  dns-benchmark -format json | jq '.results | map(select(.score != null)) | min_by(.score)'
+  ```
+
+  Each result includes provider, profile, roles, endpoint ID, IP family, transport, TLS server name, catalogue version, source URLs, comparison group, explicit check states (`pass`, `fail`, `inconclusive`, `not_applicable`), and error/truncation/EDE counters.
+- **CSV output (`-format csv`):** includes all latency, score, reliability, query-count, enabled check, identity, policy, probe-state, and skipped-query columns.
+- **Atomic file writes (`-o`):** validates writability before starting, writes to a temporary file in the target directory, and renames on completion so an interrupted crash never corrupts an existing file (`Ctrl+C` still writes partial results).
+
+</details>
+
+<details>
+<summary><strong>Development and testing</strong></summary>
+
+```bash
+make help        # List all Makefile targets
+make test        # Run all unit and local fixture tests
+make test-race   # Run tests with race detection
+make check       # Format, vet, and test
+make build-all   # Cross-compile release binaries for all platforms
+```
+
+Tests run against local UDP, TCP, TLS, HTTPS, and QUIC fixtures without querying public resolvers. Catalogue structure is validated on every load; to verify catalogue review dates locally:
+
+```bash
+DNSBENCH_CHECK_CATALOG_FRESHNESS=1 go test -run TestCatalogFreshness ./pkg/catalog
+```
+
+</details>
+
+> [!NOTE]
+> **Ethical querying:** `dns-benchmark` rate-limits and bounds concurrency by default to avoid straining public DNS services. DoH requests identify themselves with `User-Agent: dns-benchmark/1.0 (+https://github.com/taihen/dns-benchmark)`. Please use it responsibly.
 
 ## License
 
